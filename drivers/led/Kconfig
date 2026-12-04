@@ -55,3 +55,11 @@ config AMLOGIC_LEDS_FD650
 	help
 	  Choose this option if you want to use the LEDS display
 	  function
+
+config AMLOGIC_LEDS_SK9822
+	bool "LED Support for the SK9822"
+	depends on AMLOGIC_LED
+	default n
+	help
+	  Choose this option if you want to use an SK9822 LED chain
+	  bit-banged on two GPIOs.

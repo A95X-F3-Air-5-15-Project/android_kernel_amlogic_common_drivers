@@ -76,4 +76,18 @@ static inline void fd650_exit(void)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_AMLOGIC_LEDS_SK9822)
+int led_sk9822_init(void);
+void led_sk9822_exit(void);
+#else
+static inline int led_sk9822_init(void)
+{
+	return 0;
+}
+
+static inline void led_sk9822_exit(void)
+{
+}
+#endif
+
 #endif /*__LED_MAIN_H_*/
