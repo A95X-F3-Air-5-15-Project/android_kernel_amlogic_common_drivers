@@ -847,6 +847,56 @@
 };
 
 /*
+ * AV/CVBS output: the box family has the 3.5 mm A/V jack on the SM1 VDAC, and
+ * both stock DTBs enable the same block through the legacy vout stack.  Here
+ * the DAC is driven through the DRM connector, which is what the vendor's own
+ * SM1 reference board does as well.
+ */
+&drm_amcvbsout {
+	status = "okay";
+};
+
+/ {
+	cvbsout {
+		compatible = "amlogic, cvbsout-sm1";
+		dev_name = "cvbsout";
+		status = "okay";
+		clocks = <&clkc CLKID_VCLK2_ENCI
+			&clkc CLKID_VCLK2_VENCI0
+			&clkc CLKID_VCLK2_VENCI1
+			&clkc CLKID_DAC_CLK>;
+		clock-names = "venci_top_gate",
+			"venci_0_gate",
+			"venci_1_gate",
+			"vdac_clk_gate";
+		/* clk path: 0 vid_pll vid2_clk, 1 gp0_pll vid2_clk,
+		 *           2 vid_pll vid1_clk, 3 gp0_pll vid1_clk
+		 */
+		clk_path = <0>;
+
+		/* performance: reg_address, reg_value */
+		performance = <0x1bf0  0x9
+			0x1b56  0x333
+			0x1b12  0x8080
+			0x1b05  0xfd
+			0x1c59  0xf850
+			0xffff  0x0>; /* ending flag */
+		performance_sarft = <0x1bf0  0x9
+			0x1b56  0x333
+			0x1b12  0x0
+			0x1b05  0x9
+			0x1c59  0xfc48
+			0xffff  0x0>; /* ending flag */
+		performance_revB_telecom = <0x1bf0  0x9
+			0x1b56  0x546
+			0x1b12  0x8080
+			0x1b05  0x9
+			0x1c59  0xf850
+			0xffff  0x0>; /* ending flag */
+	};
+};
+
+/*
  * VDDCPU of the S905X3 boxes is PWM_AO_D on GPIOE_1.  Without the pin mux
  * the PWM drives a pad that is not routed to the regulator, so every OPP
  * change silently keeps the voltage the bootloader set.  pwm_ao_d_pins3 in
