@@ -846,8 +846,16 @@
 	logo_addr = "0x3d800000";
 };
 
+/*
+ * VDDCPU of the S905X3 boxes is PWM_AO_D on GPIOE_1.  Without the pin mux
+ * the PWM drives a pad that is not routed to the regulator, so every OPP
+ * change silently keeps the voltage the bootloader set.  pwm_ao_d_pins3 in
+ * mesonsm1.dtsi already describes exactly that group (pwm_ao_d_e).
+ */
 &pwm_AO_cd {
-		status = "okay";
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&pwm_ao_d_pins3>;
 };
 
 &i2c0 {
@@ -1484,6 +1492,10 @@
 	//vmmc-supply = <&vddao3v3_reg>;
 	//vqmmc-supply = <&vddio_c>;
 	status = "okay";
+	/* Only ever a plain SD card here: skip the SDIO and eMMC probes, they
+	 * only cost four CMD5 timeouts per boot. */
+	no-sdio;
+	no-mmc;
 	pinctrl-0 = <&sdcard_pins>;
 	pinctrl-1 = <&sdcard_clk_gate_pins>;
 	pinctrl-2 = <&sd_1bit_pins>;
@@ -1600,8 +1612,12 @@
 	status = "disable";
 };
 
+/*
+ * Nothing on these boxes uses the SAR ADC, and the node has no vref-supply,
+ * so its probe fails with -ENODEV on every boot.
+ */
 &saradc {
-	status = "okay";
+	status = "disabled";
 };
 
 
