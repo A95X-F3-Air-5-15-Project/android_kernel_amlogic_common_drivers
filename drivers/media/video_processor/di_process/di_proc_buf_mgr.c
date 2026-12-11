@@ -523,7 +523,7 @@ struct uvm_di_mgr_t *get_uvm_di_mgr(struct file *file_vf)
 int vf_ref_count_dec(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
 {
 	dp_buf_print(buf_mgr, PRINT_OTHER, "ref_count need -1: frame_index=%d, cur_count=%d\n",
-		vf_ref->vf->frame_index, vf_ref->ref_count);
+		vf_ref->frame_index, vf_ref->ref_count);
 	mutex_lock(&buf_mgr->ref_count_mutex);
 
 	if (vf_ref->ref_count > 1) {
@@ -534,13 +534,18 @@ int vf_ref_count_dec(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
 		mutex_unlock(&buf_mgr->ref_count_mutex);
 
 		dp_buf_print(buf_mgr, PRINT_OTHER, "recycle: frame_index=%d\n",
-			vf_ref->vf->frame_index);
-		if (vf_ref->qbuf_id == buf_mgr->reset_id)
+			vf_ref->frame_index);
+		/*
+		 * The decoder already handed the buffer back, so it has to go
+		 * back into its queue even when the reset moved the generation
+		 * on: this drop belongs to that same reset.
+		 */
+		if (vf_ref->qbuf_id > 0)
 			buf_mgr->recycle_buffer_cb(buf_mgr->caller_data, vf_ref->file,
 				buf_mgr->instance_id);
 		else
 			dp_buf_print(buf_mgr, PRINT_ERROR,
-				"ref_dec, last instance qbuf, no recycle %d, %d\n",
+				"ref_dec, no qbuf, no recycle %d, %d\n",
 				vf_ref->qbuf_id, buf_mgr->reset_id);
 		pop_from_ref_list(buf_mgr, vf_ref);
 	} else {
@@ -619,10 +624,6 @@ int buf_mgr_reset(struct dp_buf_mgr_t *buf_mgr)
 
 	dp_buf_print(buf_mgr, PRINT_OTHER, "%s func is called\n", __func__);
 
-	mutex_lock(&buf_mgr->file_mutex);
-	buf_mgr->reset_id++;
-	mutex_unlock(&buf_mgr->file_mutex);
-
 	buf_mgr->receive_count = 0;
 
 	if (buf_mgr->ref_list_1) {
@@ -634,10 +635,13 @@ int buf_mgr_reset(struct dp_buf_mgr_t *buf_mgr)
 		}
 	}
 
-	if (buf_mgr->ref_list_2) {
-		if (buf_mgr->ref_list_2->ref_number == 3)
-			vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_2);
-	}
+	if (buf_mgr->ref_list_2 && buf_mgr->ref_list_2->ref_number == 3)
+		vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_2);
+
+	/* Move the generation on only once the pending holders are dropped. */
+	mutex_lock(&buf_mgr->file_mutex);
+	WRITE_ONCE(buf_mgr->reset_id, buf_mgr->reset_id + 1);
+	mutex_unlock(&buf_mgr->file_mutex);
 
 	buf_mgr->ref_list_1 = NULL;
 	buf_mgr->ref_list_2 = NULL;
