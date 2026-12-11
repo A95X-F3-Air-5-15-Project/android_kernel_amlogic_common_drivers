@@ -1730,15 +1730,12 @@ static int vidioc_streamoff(struct file *file, void *priv, enum v4l2_buf_type i)
 
 	dprintk(dev, 2, "%s\n", __func__);
 
-	/*
-	 * Typical driver might need to wait here until dma engine stops.
-	 * In this case we can abort immediately, so it's just a noop.
-	 */
+	/* Reset may synchronously recycle buffers back into input_queue. */
+	buf_mgr_reset(dev->dp_buf_mgr);
 	mutex_lock(&dev->mutex_input);
 	v4l2q_init(&dev->input_queue, V4LVIDEO_POOL_SIZE,
 		   (void **)&dev->v4lvideo_input_queue[0]);
 	mutex_unlock(&dev->mutex_input);
-	buf_mgr_reset(dev->dp_buf_mgr);
 	return 0;
 }
 
