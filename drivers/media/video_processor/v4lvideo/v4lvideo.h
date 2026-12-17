@@ -55,6 +55,12 @@
 #define MAX_HEIGHT 4096
 
 #define V4LVIDEO_POOL_SIZE 18
+/*
+ * v4l2q_s treats wp == rp as empty, so a ring of size N stores N - 1
+ * elements. The pool arrays must hold one spare slot to keep the full
+ * V4LVIDEO_POOL_SIZE buffers queued without the ring looking empty.
+ */
+#define V4LVIDEO_QUEUE_SIZE (V4LVIDEO_POOL_SIZE + 1)
 #define ION_VF_RECEIVER_NAME_SIZE 32
 
 #define V4LVID_INFO(fmt, args...) pr_info("v4lvid: info: " fmt, ## args)
@@ -112,6 +118,14 @@ static inline int v4l2q_level(struct v4l2q_s *q)
 static inline void v4l2q_push(struct v4l2q_s *q, void *vf)
 {
 	int wp = q->wp;
+
+	/* Capacity is size - 1: pushing into the last free slot would make
+	 * wp == rp and silently lose every queued entry.
+	 */
+	if (q->size < 2 || v4l2q_level(q) >= q->size - 1) {
+		pr_err("%s: ring full, drop %p\n", __func__, vf);
+		return;
+	}
 
 	/*ToDo*/
 	smp_mb();
@@ -237,8 +251,8 @@ struct v4lvideo_dev {
 
 	struct v4l2q_s input_queue;
 	struct v4l2q_s display_queue;
-	struct v4l2_buffer *v4lvideo_input_queue[V4LVIDEO_POOL_SIZE];
-	struct v4lvideo_file_s *v4lvideo_display_queue[V4LVIDEO_POOL_SIZE];
+	struct v4l2_buffer *v4lvideo_input_queue[V4LVIDEO_QUEUE_SIZE];
+	struct v4lvideo_file_s *v4lvideo_display_queue[V4LVIDEO_QUEUE_SIZE];
 	/* mutex_input */
 	struct mutex mutex_input;
 	/* mutex_opened */

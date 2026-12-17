@@ -1730,10 +1730,15 @@ static int vidioc_streamoff(struct file *file, void *priv, enum v4l2_buf_type i)
 
 	dprintk(dev, 2, "%s\n", __func__);
 
-	/* Reset may synchronously recycle buffers back into input_queue. */
-	buf_mgr_reset(dev->dp_buf_mgr);
+	/*
+	 * Reset may synchronously recycle buffers back into input_queue via
+	 * v4lvideo_recycle_vf(), which takes mutex_input itself, so it must
+	 * stay outside the lock and run before the queue is reinitialised.
+	 */
+	if (dev->dp_buf_mgr)
+		buf_mgr_reset(dev->dp_buf_mgr);
 	mutex_lock(&dev->mutex_input);
-	v4l2q_init(&dev->input_queue, V4LVIDEO_POOL_SIZE,
+	v4l2q_init(&dev->input_queue, V4LVIDEO_QUEUE_SIZE,
 		   (void **)&dev->v4lvideo_input_queue[0]);
 	mutex_unlock(&dev->mutex_input);
 	return 0;
@@ -1778,7 +1783,7 @@ static int vidioc_open(struct file *file)
 	dev->vf_wait_cnt = 0;
 
 	v4l2q_init(&dev->input_queue,
-		   V4LVIDEO_POOL_SIZE,
+		   V4LVIDEO_QUEUE_SIZE,
 		   (void **)&dev->v4lvideo_input_queue[0]);
 
 	memset(&dev->v4lvideo_file[0], 0,
@@ -1798,6 +1803,15 @@ static int vidioc_open(struct file *file)
 	dev->dp_buf_mgr = buf_mgr_creat(DEC_TYPE_V4LVIDEO,
 		dev->inst,
 		(void *)dev, v4lvideo_recycle_vf);
+	if (!dev->dp_buf_mgr) {
+		pr_err("%s: buf_mgr_creat fail\n", __func__);
+		mutex_lock(&dev->mutex_opened);
+		dev->opened = false;
+		mutex_unlock(&dev->mutex_opened);
+		if (dev->fd_num > 0)
+			dev->fd_num--;
+		return -ENOMEM;
+	}
 
 	return 0;
 }
@@ -1832,7 +1846,11 @@ static int vidioc_close(struct file *file)
 		total_release_count[inst_id],
 		total_get_count[inst_id] - total_put_count[inst_id]
 		- total_release_count[inst_id]);
-	buf_mgr_release(dev->dp_buf_mgr);
+	if (dev->dp_buf_mgr) {
+		if (buf_mgr_release(dev->dp_buf_mgr))
+			pr_err("%s: buf_mgr_release fail\n", __func__);
+		dev->dp_buf_mgr = NULL;
+	}
 
 	return 0;
 }
@@ -2214,6 +2232,15 @@ static int vidioc_qbuf_2(struct file *file, void *priv, struct v4l2_buffer *p)
 	int ret;
 	bool first_in = false;
 
+	if (p->index >= V4LVIDEO_POOL_SIZE) {
+		pr_err("v4lvideo: qbuf_2 err index=%u\n", p->index);
+		return -EINVAL;
+	}
+	if (!dev->dp_buf_mgr) {
+		pr_err("%s: dp_buf_mgr NULL\n", __func__);
+		return -EINVAL;
+	}
+
 	dev->v4lvideo_input[p->index] = *p;
 
 	v4l_print(dev->inst, PRINT_OTHER, "qbuf q_count=%d, fd=%d\n", q_count[inst_id], p->m.fd);
@@ -2556,9 +2583,16 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *p)
 
 	mutex_unlock(&dev->mutex_input);
 
-	ret = buf_mgr_dq_checkin(dev->dp_buf_mgr, file_vf);
-	if (ret != 0)
-		v4l_print(dev->inst, PRINT_OTHER, "dq_checkin fail\n");
+	/*
+	 * dq_checkin may synchronously recycle an older buffer through
+	 * v4lvideo_recycle_vf(), which locks mutex_input, so it has to run
+	 * after the unlock.
+	 */
+	if (dev->dp_buf_mgr) {
+		ret = buf_mgr_dq_checkin(dev->dp_buf_mgr, file_vf);
+		if (ret != 0)
+			v4l_print(dev->inst, PRINT_OTHER, "dq_checkin fail\n");
+	}
 
 	fput(file_vf);
 
@@ -2665,7 +2699,7 @@ static int video_receiver_event_fun(int type, void *data, void *private_data)
 	} else if (type == VFRAME_EVENT_PROVIDER_REG) {
 		mutex_lock(&dev->mutex_input);
 		v4l2q_init(&dev->display_queue,
-			   V4LVIDEO_POOL_SIZE,
+			   V4LVIDEO_QUEUE_SIZE,
 			   (void **)&dev->v4lvideo_display_queue[0]);
 		dev->frame_num = 0;
 		dev->first_frame = 0;
@@ -2839,31 +2873,19 @@ struct file *v4lvideo_alloc_file(void)
 
 	private_data->md.p_md  = vmalloc(MD_BUF_SIZE);
 	if (!private_data->md.p_md) {
-		kfree((u8 *)private_data);
+		fput(file);
 		return NULL;
 	}
 
 	private_data->md.p_comp = vmalloc(COMP_BUF_SIZE);
 	if (!private_data->md.p_comp) {
-		if (private_data->md.p_md) {
-			vfree(private_data->md.p_md);
-			private_data->md.p_md = NULL;
-		}
-		kfree((u8 *)private_data);
+		fput(file);
 		return NULL;
 	}
 
 	private_data->p_ud_param = vmalloc(VF_UD_MAX_SIZE);
 	if (!private_data->p_ud_param) {
-		if (private_data->md.p_md) {
-			vfree(private_data->md.p_md);
-			private_data->md.p_md = NULL;
-		}
-		if (private_data->md.p_comp) {
-			vfree(private_data->md.p_comp);
-			private_data->md.p_comp = NULL;
-		}
-		kfree((u8 *)private_data);
+		fput(file);
 		return NULL;
 	}
 
@@ -2901,35 +2923,22 @@ int v4lvideo_alloc_fd(int *fd)
 
 	private_data->md.p_md  = vmalloc(MD_BUF_SIZE);
 	if (!private_data->md.p_md) {
-		kfree((u8 *)private_data);
 		put_unused_fd(file_fd);
+		fput(file);
 		return -ENOMEM;
 	}
 
 	private_data->md.p_comp = vmalloc(COMP_BUF_SIZE);
 	if (!private_data->md.p_comp) {
-		if (private_data->md.p_md) {
-			vfree(private_data->md.p_md);
-			private_data->md.p_md = NULL;
-		}
-		kfree((u8 *)private_data);
 		put_unused_fd(file_fd);
+		fput(file);
 		return -ENOMEM;
 	}
 
 	private_data->p_ud_param = vmalloc(VF_UD_MAX_SIZE);
 	if (!private_data->p_ud_param) {
-		if (private_data->md.p_md) {
-			vfree(private_data->md.p_md);
-			private_data->md.p_md = NULL;
-		}
-		if (private_data->md.p_comp) {
-			vfree(private_data->md.p_comp);
-			private_data->md.p_comp = NULL;
-		}
-
-		kfree((u8 *)private_data);
 		put_unused_fd(file_fd);
+		fput(file);
 		return -ENOMEM;
 	}
 
