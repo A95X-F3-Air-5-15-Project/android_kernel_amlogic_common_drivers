@@ -280,10 +280,24 @@ void am_cvbs_encoder_mode_set(struct drm_encoder *encoder,
 void am_cvbs_encoder_enable(struct drm_encoder *encoder,
 	struct drm_atomic_state *state)
 {
-	struct am_meson_crtc_state *meson_crtc_state = to_am_meson_crtc_state(encoder->crtc->state);
-	struct am_meson_crtc *amcrtc = to_am_meson_crtc(encoder->crtc);
-	struct drm_display_mode *mode = &encoder->crtc->state->adjusted_mode;
-	enum vmode_e vmode = meson_crtc_state->vmode;
+	struct drm_crtc *crtc = encoder->crtc;
+	struct drm_crtc_state *crtc_state;
+	struct am_meson_crtc *amcrtc;
+	struct am_meson_crtc_state *meson_crtc_state;
+	struct drm_display_mode *mode;
+	enum vmode_e vmode;
+
+	if (!crtc)
+		return;
+
+	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	if (!crtc_state)
+		crtc_state = crtc->state;
+	if (!crtc_state)
+		return;
+
+	meson_crtc_state = to_am_meson_crtc_state(crtc_state);
+	vmode = meson_crtc_state->vmode;
 
 	if ((vmode & VMODE_MODE_BIT_MASK) != VMODE_CVBS)
 		return;
@@ -291,8 +305,14 @@ void am_cvbs_encoder_enable(struct drm_encoder *encoder,
 	if (meson_crtc_state->uboot_mode_init == 1)
 		vmode |= VMODE_INIT_BIT_MASK;
 
+	amcrtc = to_am_meson_crtc(crtc);
+	mode = &crtc_state->adjusted_mode;
+
 	meson_vout_notify_mode_change(amcrtc->vout_index,
 		vmode, EVENT_MODE_SET_START);
+	if (vout_func_validate_vmode(amcrtc->vout_index, mode->name, 0) !=
+	    VMODE_MAX)
+		vout_func_set_state(amcrtc->vout_index, vmode);
 	cvbs_set_current_vmode(vmode, NULL);
 	meson_vout_notify_mode_change(amcrtc->vout_index,
 		vmode, EVENT_MODE_SET_FINISH);
@@ -302,6 +322,21 @@ void am_cvbs_encoder_enable(struct drm_encoder *encoder,
 void am_cvbs_encoder_disable(struct drm_encoder *encoder,
 	struct drm_atomic_state *state)
 {
+	struct am_meson_crtc *amcrtc;
+	enum vmode_e mode;
+
+	if (!encoder->crtc)
+		return;
+
+	amcrtc = to_am_meson_crtc(encoder->crtc);
+	/* Switch vout core away from CVBS so cvbs_module_disable()
+	 * turns off VENC/VDAC and clears the CVBS server state bit.
+	 */
+	mode = vout_func_validate_vmode(amcrtc->vout_index, "null", 0);
+	if (mode != VMODE_MAX)
+		vout_func_set_state(amcrtc->vout_index, mode);
+
+	DRM_DEBUG("%s[%d]: cvbs disabled\n", __func__, amcrtc->crtc_index);
 }
 
 static const struct drm_encoder_helper_funcs am_cvbs_encoder_helper_funcs = {
