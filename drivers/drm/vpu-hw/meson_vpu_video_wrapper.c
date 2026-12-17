@@ -335,6 +335,9 @@ static void video_set_state(struct meson_vpu_block *vblk,
 	u32 pixel_format, src_h, byte_stride, pic_w, pic_h;
 	u32 recal_src_w, recal_src_h;
 	u64 phy_addr, phy_addr2 = 0;
+#ifdef CONFIG_AMLOGIC_VIDEO_COMPOSER
+	int ret = 0;
+#endif
 
 	MESON_DRM_BLOCK("%s", __func__);
 
@@ -451,7 +454,10 @@ static void video_set_state(struct meson_vpu_block *vblk,
 				vf_info.crop_x, vf_info.crop_y, vf_info.crop_w, vf_info.crop_h,
 				vf_info.buffer_w, vf_info.buffer_h);
 #ifdef CONFIG_AMLOGIC_VIDEO_COMPOSER
-			video_display_setframe(vblk->index, &vf_info, 0);
+			ret = video_display_setframe(vblk->index, &vf_info, 0);
+			if (ret)
+				DRM_ERROR("%s: video_display_setframe failed: %d\n",
+					  video->base.name, ret);
 #endif
 		} else {
 			/*crop bottow*/
@@ -502,7 +508,10 @@ static void video_set_state(struct meson_vpu_block *vblk,
 						vf_info.release_fence);
 			}
 #ifdef CONFIG_AMLOGIC_VIDEO_COMPOSER
-			video_display_setframe(vblk->index, &vf_info, 0);
+			ret = video_display_setframe(vblk->index, &vf_info, 0);
+			if (ret)
+				DRM_ERROR("%s: video_display_setframe failed: %d\n",
+					  video->base.name, ret);
 #endif
 		} else {
 			if (pixel_format == DRM_FORMAT_NV12 ||

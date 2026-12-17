@@ -1163,6 +1163,15 @@ static struct vframe_s *vd_get_vf_from_buf(struct composer_dev *dev,
 	if (is_dec_vf) {
 		vc_print(dev->index, PRINT_OTHER, "vf is from decoder.\n");
 		vf = dmabuf_get_vframe(buf);
+		if (IS_ERR_OR_NULL(vf)) {
+			vc_print(dev->index, PRINT_ERROR,
+				 "%s: dmabuf_get_vframe failed.\n",
+				 __func__);
+			/* NULL: dmabuf_get_vframe already took a handle ref */
+			if (!vf)
+				dmabuf_put_vframe(buf);
+			return NULL;
+		}
 		vc_print(dev->index, PRINT_OTHER,
 			"vframe_type = 0x%x, vframe_flag = 0x%x.\n",
 			vf->type,
@@ -1565,6 +1574,7 @@ int video_display_setframe(int layer_index,
 			vc_print(dev->index, PRINT_ERROR,
 				 "%s: get prepare_data failed.\n",
 				 __func__);
+			dma_buf_put(frame_info->dmabuf);
 			return -ENOENT;
 		}
 
@@ -1574,6 +1584,8 @@ int video_display_setframe(int layer_index,
 				vc_print(layer_index, PRINT_ERROR,
 					"%s: get vf failed.\n",
 					__func__);
+				vd_prepare_data_q_put(dev, vd_prepare);
+				dma_buf_put(frame_info->dmabuf);
 				return -ENOENT;
 			}
 			vd_prepare->src_frame = vf;
