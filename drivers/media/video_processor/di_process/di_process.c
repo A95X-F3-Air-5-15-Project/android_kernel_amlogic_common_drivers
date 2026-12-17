@@ -35,6 +35,8 @@
 #include "di_process.h"
 #include "di_proc_file.h"
 
+MODULE_IMPORT_NS(MINIDUMP);
+
 #define DI_PROCESS_DEVICE_NAME   "di_process-dev"
 #define WAIT_THREAD_STOPPED_TIMEOUT 20
 #define WAIT_READY_Q_TIMEOUT 100
@@ -159,18 +161,24 @@ static struct file_private_data *dp_get_file_private(struct di_process_dev *dev,
 	if (is_v4lvideo_fd) {
 		file_private_data =
 			(struct file_private_data *)(file_vf->private_data);
+		if (!file_private_data)
+			dp_print(dev->index, PRINT_ERROR,
+				 "v4lvideo file_private_data is NULL\n");
 		return file_private_data;
+	}
+
+	if (!file_vf->private_data || !is_dma_buf_file(file_vf)) {
+		dp_print(dev->index, PRINT_ERROR,
+			 "file is not a dmabuf file\n");
+		return NULL;
 	}
 
 	uhmod = uvm_get_hook_mod((struct dma_buf *)(file_vf->private_data),
 				 VF_PROCESS_V4LVIDEO);
-	if (!uhmod) {
-		dp_print(dev->index, PRINT_ERROR,
-			 "dma file file_private_data is NULL\n");
-		return NULL;
-	}
-
-	if (IS_ERR_VALUE(uhmod) || !uhmod->arg) {
+	if (IS_ERR_OR_NULL(uhmod) || !uhmod->arg) {
+		if (!IS_ERR_OR_NULL(uhmod))
+			uvm_put_hook_mod((struct dma_buf *)(file_vf->private_data),
+					 VF_PROCESS_V4LVIDEO);
 		dp_print(dev->index, PRINT_ERROR,
 			 "dma file file_private_data is NULL\n");
 		return NULL;
@@ -194,6 +202,12 @@ static struct vframe_s *get_vf_from_file(struct di_process_dev *dev,
 		dp_print(dev->index, PRINT_ERROR,
 			"%s: invalid param.\n",
 			__func__);
+		return vf;
+	}
+
+	if (!file_vf->private_data || !is_dma_buf_file(file_vf)) {
+		dp_print(dev->index, PRINT_ERROR,
+			"%s: file is not a dmabuf file\n", __func__);
 		return vf;
 	}
 
@@ -467,7 +481,12 @@ static int check_dropped(struct di_process_dev *dev, struct uvm_di_mgr_t *uvm_di
 	struct vframe_s *vf)
 {
 	int index_diff = 0;
-	struct dp_buf_mgr_t *buf_mgr = uvm_di_mgr->buf_mgr;
+	struct dp_buf_mgr_t *buf_mgr;
+
+	if (!dev || !vf || !uvm_di_mgr || !uvm_di_mgr->buf_mgr)
+		return 0;
+
+	buf_mgr = uvm_di_mgr->buf_mgr;
 
 	if (dev->last_dec_type != buf_mgr->dec_type ||
 		dev->last_instance_id != buf_mgr->instance_id ||
@@ -521,8 +540,20 @@ static int queue_input_to_di(struct di_process_dev *dev, struct vframe_s *vf,
 	ret = di_empty_input_buffer(dev->di_index, di_buf);
 	if (ret != 0) {
 		di_buf->caller_mng.queued = false;
+		di_buf->caller_mng.dropped = false;
+		di_buf->caller_mng.dummy = false;
+		di_buf->caller_mng.src_file = NULL;
+		di_buf->vf = NULL;
+		di_buf->flag = 0;
+		vf->crop[0] = 0;
+		vf->crop[1] = 0;
+		vf->crop[2] = 0;
+		vf->vc_private = NULL;
 		dp_print(dev->index, PRINT_ERROR,
-		"empty_input err: ret=%d, di_index=%d\n", ret, dev->di_index);
+			"empty_input err: ret=%d, di_index=%d\n", ret, dev->di_index);
+		if (!kfifo_put(&dev->di_input_free_q, di_buf))
+			dp_print(dev->index, PRINT_ERROR,
+				"%s: return di_input_free_q fail\n", __func__);
 		return ret;
 	}
 	dev->empty_count++;
@@ -586,11 +617,23 @@ static void di_process_task(struct di_process_dev *dev)
 	dummy = received_frame->dummy;
 	if (!vf) {
 		dp_print(dev->index, PRINT_ERROR, "%s:vf is NULL\n", __func__);
+		if (file_vf)
+			dp_put_file(dev, file_vf);
+		received_frame->file_vf = NULL;
+		received_frame->vf = NULL;
+		received_frame->dummy = false;
+		atomic_set(&received_frame->on_use, false);
 		return;
 	}
 
-	if (!file_vf && !dummy)
+	if (!file_vf && !dummy) {
 		dp_print(dev->index, PRINT_ERROR, "file_vf is NULL\n");
+		received_frame->file_vf = NULL;
+		received_frame->vf = NULL;
+		received_frame->dummy = false;
+		atomic_set(&received_frame->on_use, false);
+		return;
+	}
 
 	is_i_frame = vf->type & VIDTYPE_INTERLACE_TOP;
 
@@ -598,7 +641,13 @@ static void di_process_task(struct di_process_dev *dev)
 		drop_count = 0;
 	} else {
 		uvm_di_mgr = get_uvm_di_mgr(file_vf);
-		drop_count = check_dropped(dev, uvm_di_mgr, vf);
+		if (!uvm_di_mgr || !uvm_di_mgr->buf_mgr) {
+			dp_print(dev->index, PRINT_ERROR,
+				"%s: uvm_di_mgr is NULL\n", __func__);
+			drop_count = 0;
+		} else {
+			drop_count = check_dropped(dev, uvm_di_mgr, vf);
+		}
 	}
 
 	need_process_count = DIPR_POOL_SIZE - kfifo_len(&dev->di_input_free_q);
@@ -609,7 +658,7 @@ static void di_process_task(struct di_process_dev *dev)
 			need_process_count);
 	}
 
-	if (is_i_frame && drop_count && q_dropped && need_q_drop) {
+	if (is_i_frame && drop_count && q_dropped && need_q_drop && uvm_di_mgr) {
 		dp_print(dev->index, PRINT_OTHER, "drop count %d\n", drop_count);
 		buf_mgr_file_lock(uvm_di_mgr);
 		ret = di_get_ref_vf(file_vf, &vf_1, &vf_2, &file_1, &file_2);
@@ -634,11 +683,11 @@ static void di_process_task(struct di_process_dev *dev)
 				video_wait_decode_fence(dev, vf_2);
 				ret = queue_input_to_di(dev, vf_2, true, file_2, false);
 				if (ret != 0)
-					fput(file_1);
+					fput(file_2);
 				video_wait_decode_fence(dev, vf_1);
 				ret = queue_input_to_di(dev, vf_1, true, file_1, false);
 				if (ret != 0)
-					fput(file_2);
+					fput(file_1);
 			} else {
 				buf_mgr_file_unlock(uvm_di_mgr);
 				dp_print(dev->index, PRINT_ERROR, "drop 2 but not find ref\n");
@@ -656,9 +705,18 @@ static void di_process_task(struct di_process_dev *dev)
 
 	if (!dummy) {
 		video_wait_decode_fence(dev, vf);
-		queue_input_to_di(dev, vf, false, file_vf, false);
+		ret = queue_input_to_di(dev, vf, false, file_vf, false);
+		if (ret != 0) {
+			dp_print(dev->index, PRINT_ERROR,
+				"%s: queue_input_to_di fail ret=%d\n", __func__, ret);
+			dp_put_file(dev, file_vf);
+		}
 	} else {
-		queue_input_to_di(dev, vf, true, file_vf, true);
+		ret = queue_input_to_di(dev, vf, true, file_vf, true);
+		if (ret != 0) {
+			dp_print(dev->index, PRINT_ERROR,
+				"%s: queue dummy error ret=%d\n", __func__, ret);
+		}
 	}
 }
 
@@ -904,7 +962,14 @@ static void file_q_init(struct di_process_dev *dev)
 	kfifo_reset(&dev->file_free_q);
 
 	for (i = 0; i < DIPR_POOL_SIZE; i++) {
+		dev->out_dmabuf[i] = NULL;
 		dmabuf = uvm_alloc_dmabuf(SZ_4K, 0, 0);
+		if (IS_ERR_OR_NULL(dmabuf)) {
+			dp_print(dev->index, PRINT_ERROR,
+				 "alloc out dmabuf failed: %ld\n",
+				 IS_ERR(dmabuf) ? PTR_ERR(dmabuf) : -ENOMEM);
+			continue;
+		}
 		if (!dmabuf_is_uvm(dmabuf))
 			dp_print(dev->index, PRINT_ERROR, "dmabuf is not uvm\n");
 		dp_print(dev->index, PRINT_OTHER, "dmabuf is uvm:dmabuf=%px\n", dmabuf);
@@ -1034,12 +1099,20 @@ static int di_process_init(struct di_process_dev *dev)
 				      dev, dev->port->name);
 	if (IS_ERR(dev->kthread)) {
 		pr_err("di_process_thread creat failed\n");
+		dev->kthread = NULL;
+		file_q_uninit(dev);
+		if (dev->di_index >= 0) {
+			di_destroy_instance(dev->di_index);
+			dev->di_index = -1;
+		}
+		dev->inited = false;
 		return -ENOMEM;
 	}
 
 	if (sched_setscheduler(dev->kthread, SCHED_FIFO, &param))
 		dp_print(dev->index, PRINT_ERROR, "Could not set realtime priority.\n");
 
+	dev->thread_stopped = false;
 	wake_up_process(dev->kthread);
 
 	return 0;
@@ -1056,21 +1129,10 @@ static int di_process_uninit(struct di_process_dev *dev)
 
 	if (dev->kthread) {
 		dev->thread_need_stop = true;
-		kthread_stop(dev->kthread);
 		wake_up_interruptible(&dev->wq);
+		kthread_stop(dev->kthread);
 		dev->kthread = NULL;
 		dev->thread_need_stop = false;
-	}
-
-	while (1) {
-		i++;
-		if (dev->thread_stopped)
-			break;
-		usleep_range(9000, 10000);
-		if (i > WAIT_THREAD_STOPPED_TIMEOUT) {
-			pr_err("wait thread timeout\n");
-			break;
-		}
 	}
 
 	if (dev->di_index >= 0) {
@@ -1182,13 +1244,22 @@ static bool check_need_do_di(struct di_process_dev *dev, struct vframe_s *vf)
 	return need_do_di;
 }
 
+static void reset_file_private_data(struct file_private_data *private_data)
+{
+	if (!private_data)
+		return;
+	private_data->file = NULL;
+	private_data->vf_p = NULL;
+	private_data->is_keep = false;
+}
+
 static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t *frame_info)
 {
 	int i;
 	struct file *file_vf = NULL;
 	struct vframe_s *vf;
 	struct dma_buf *dmabuf;
-	int out_fd;
+	int out_fd = -1;
 	int out_fence_fd;
 	struct file_private_data *private_data = NULL;
 	u32 is_repeat = false;
@@ -1216,6 +1287,13 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 		dp_print(dev->index, PRINT_ERROR,
 			 "set_frame fd is invalid!!!\n");
 		return -EINVAL;
+	}
+
+	if (!file_vf->private_data || !is_dma_buf_file(file_vf)) {
+		dp_print(dev->index, PRINT_ERROR,
+			 "set_frame fd is not a dmabuf file!!!\n");
+		ret = -EINVAL;
+		goto error1;
 	}
 
 	/*need add: check file has vf, if not return bypass*/
@@ -1330,6 +1408,12 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 		}
 		dp_print(dev->index, PRINT_OTHER, "q dummy vf to DI\n");
 		i = get_received_frame_free_index(dev);
+		if (i < 0) {
+			dp_print(dev->index, PRINT_ERROR,
+				 "get_received_frame_free_index fail\n");
+			ret = -EAGAIN;
+			goto error1;
+		}
 
 		memcpy(&dev->dummy_vf, vf, sizeof(struct vframe_s));
 		dev->received_frame[i].file_vf = NULL;
@@ -1341,8 +1425,15 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 
 		atomic_set(&dev->received_frame[i].on_use, true);
 
-		if (!kfifo_put(&dev->receive_q, &dev->received_frame[i]))
+		if (!kfifo_put(&dev->receive_q, &dev->received_frame[i])) {
 			dp_print(dev->index, PRINT_ERROR, "put ready fail\n");
+			dev->received_frame[i].file_vf = NULL;
+			dev->received_frame[i].vf = NULL;
+			dev->received_frame[i].dummy = false;
+			atomic_set(&dev->received_frame[i].on_use, false);
+			ret = -EAGAIN;
+			goto error1;
+		}
 
 		wake_up_interruptible(&dev->wq);
 
@@ -1350,25 +1441,34 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 			dp_print(dev->index, PRINT_OTHER, "q dummy second vf to DI\n");
 
 			i = get_received_frame_free_index(dev);
+			if (i < 0) {
+				dp_print(dev->index, PRINT_ERROR,
+					 "get_received_frame_free_index fail for second dummy\n");
+			} else {
+				memcpy(&dev->dummy_vf1, vf, sizeof(struct vframe_s));
+				dev->dummy_vf1.type &= ~VIDTYPE_TYPEMASK;
+				dev->dummy_vf1.hdr10p_data_size = 0;
+				dev->dummy_vf1.hdr10p_data_buf = NULL;
+				dev->dummy_vf1.meta_data_size = 0;
+				dev->dummy_vf1.meta_data_buf = NULL;
+				dev->dummy_vf1.vf_ud_param.magic_code = 0;
+				dev->dummy_vf1.src_fmt.sei_magic_code = 0;
+				dev->dummy_vf1.height >>= 1;
+				dev->dummy_vf1.compHeight >>= 1;
+				dev->received_frame[i].file_vf = NULL;
+				dev->received_frame[i].vf = &dev->dummy_vf1;
+				dev->received_frame[i].dummy = true;
 
-			memcpy(&dev->dummy_vf1, vf, sizeof(struct vframe_s));
-			dev->dummy_vf1.type &= ~VIDTYPE_TYPEMASK;
-			dev->dummy_vf1.hdr10p_data_size = 0;
-			dev->dummy_vf1.hdr10p_data_buf = NULL;
-			dev->dummy_vf1.meta_data_size = 0;
-			dev->dummy_vf1.meta_data_buf = NULL;
-			dev->dummy_vf1.vf_ud_param.magic_code = 0;
-			dev->dummy_vf1.src_fmt.sei_magic_code = 0;
-			dev->dummy_vf1.height >>= 1;
-			dev->dummy_vf1.compHeight >>= 1;
-			dev->received_frame[i].file_vf = NULL;
-			dev->received_frame[i].vf = &dev->dummy_vf1;
-			dev->received_frame[i].dummy = true;
-
-			atomic_set(&dev->received_frame[i].on_use, true);
-			if (!kfifo_put(&dev->receive_q, &dev->received_frame[i]))
-				dp_print(dev->index, PRINT_ERROR, "put ready fail\n");
-			wake_up_interruptible(&dev->wq);
+				atomic_set(&dev->received_frame[i].on_use, true);
+				if (!kfifo_put(&dev->receive_q, &dev->received_frame[i])) {
+					dp_print(dev->index, PRINT_ERROR, "put ready fail\n");
+					dev->received_frame[i].file_vf = NULL;
+					dev->received_frame[i].vf = NULL;
+					dev->received_frame[i].dummy = false;
+					atomic_set(&dev->received_frame[i].on_use, false);
+				}
+				wake_up_interruptible(&dev->wq);
+			}
 		}
 
 		dev->q_dummy_frame_done = true;
@@ -1398,6 +1498,19 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 			return 0;
 		}
 
+		if (!dev->last_dmabuf) {
+			dp_print(dev->index, PRINT_ERROR, "repeat frame without dmabuf\n");
+			ret = -EINVAL;
+			goto error1;
+		}
+
+		out_fd = get_unused_fd_flags(O_CLOEXEC);
+		if (out_fd < 0) {
+			dp_print(dev->index, PRINT_ERROR, "not fd!!!\n");
+			ret = -ENOMEM;
+			goto error1;
+		}
+
 		dp_put_file(dev, file_vf);
 		dmabuf = dev->last_dmabuf;
 		dp_print(dev->index, PRINT_OTHER, "repeat frame\n");
@@ -1418,6 +1531,12 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 		}
 
 		i = get_received_frame_free_index(dev);
+		if (i < 0) {
+			dp_print(dev->index, PRINT_ERROR,
+				 "get_received_frame_free_index fail\n");
+			ret = -EAGAIN;
+			goto error1;
+		}
 
 		if (!kfifo_get(&dev->file_free_q, &dmabuf)) {
 			dp_print(dev->index, PRINT_ERROR, "peek free dma_buf fail!!!\n");
@@ -1425,6 +1544,38 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 			goto error1;
 		}
 		private_data = di_proc_get_file_private_data(dmabuf->file, true);
+		if (!private_data) {
+			dp_print(dev->index, PRINT_ERROR,
+				 "get file_private_data fail!!!\n");
+			ret = -ENOMEM;
+			if (!kfifo_put(&dev->file_free_q, dmabuf))
+				dp_print(dev->index, PRINT_ERROR,
+					 "return file_free_q fail!!!\n");
+			goto error1;
+		}
+
+		if (kfifo_avail(&dev->file_wait_q) == 0 ||
+		    kfifo_avail(&dev->receive_q) == 0) {
+			dp_print(dev->index, PRINT_ERROR,
+				 "file_wait_q or receive_q is full!!!\n");
+			ret = -EAGAIN;
+			reset_file_private_data(private_data);
+			if (!kfifo_put(&dev->file_free_q, dmabuf))
+				dp_print(dev->index, PRINT_ERROR,
+					 "return file_free_q fail!!!\n");
+			goto error1;
+		}
+
+		out_fd = get_unused_fd_flags(O_CLOEXEC);
+		if (out_fd < 0) {
+			dp_print(dev->index, PRINT_ERROR, "not fd!!!\n");
+			ret = -ENOMEM;
+			reset_file_private_data(private_data);
+			if (!kfifo_put(&dev->file_free_q, dmabuf))
+				dp_print(dev->index, PRINT_ERROR,
+					 "return file_free_q fail!!!\n");
+			goto error1;
+		}
 
 		//private_data->vf = *vf;
 		private_data->vf_p = NULL;
@@ -1435,8 +1586,16 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 
 		out_fence_fd = dp_timeline_create_fence(dev);
 
-		if (!kfifo_put(&dev->file_wait_q, dmabuf))
+		if (!kfifo_put(&dev->file_wait_q, dmabuf)) {
 			dp_print(dev->index, PRINT_ERROR, "put file_wait fail\n");
+			reset_file_private_data(private_data);
+			put_unused_fd(out_fd);
+			ret = -EAGAIN;
+			if (!kfifo_put(&dev->file_free_q, dmabuf))
+				dp_print(dev->index, PRINT_ERROR,
+					 "return file_free_q fail!!!\n");
+			goto error1;
+		}
 
 		dev->received_frame[i].file_vf = file_vf;
 		dev->received_frame[i].vf = vf;
@@ -1444,19 +1603,22 @@ static int di_process_set_frame(struct di_process_dev *dev, struct frame_info_t 
 
 		atomic_set(&dev->received_frame[i].on_use, true);
 
-		if (!kfifo_put(&dev->receive_q, &dev->received_frame[i]))
+		if (!kfifo_put(&dev->receive_q, &dev->received_frame[i])) {
 			dp_print(dev->index, PRINT_ERROR, "put ready fail\n");
+			dev->received_frame[i].file_vf = NULL;
+			dev->received_frame[i].vf = NULL;
+			dev->received_frame[i].dummy = false;
+			atomic_set(&dev->received_frame[i].on_use, false);
+			reset_file_private_data(private_data);
+			put_unused_fd(out_fd);
+			ret = -EAGAIN;
+			goto error1;
+		}
 
 		wake_up_interruptible(&dev->wq);
 	}
 
 	frame_info->out_fence_fd = out_fence_fd;
-
-	out_fd = get_unused_fd_flags(O_CLOEXEC);
-	if (out_fd < 0) {
-		dp_print(dev->index, PRINT_ERROR, "not fd!!!\n");
-		return -ENOMEM;
-	}
 	fd_install(out_fd, dmabuf->file);
 
 	dma_buf_get(out_fd);
@@ -1489,6 +1651,11 @@ static int di_process_q_output(struct di_process_dev *dev, u32 fd)
 	struct vframe_s *vf;
 	int frame_index = -1;
 
+	if (!dev || !dev->inited) {
+		pr_err("%s: dev is null or not inited\n", __func__);
+		return -EINVAL;
+	}
+
 	dp_print(dev->index, PRINT_OTHER, "qbuf fd_____111 = %d\n", fd);
 
 	file_vf = fget(fd);
@@ -1496,9 +1663,11 @@ static int di_process_q_output(struct di_process_dev *dev, u32 fd)
 		dp_print(dev->index, PRINT_ERROR, "qbuf fd invalid!!!\n");
 		return 0;
 	}
-	if (!file_vf->private_data) {
-		dp_print(dev->index, PRINT_ERROR, "qbuf fd invalid!!! private_data NULL\n");
-		return 0;
+	if (!file_vf->private_data || !is_dma_buf_file(file_vf)) {
+		dp_print(dev->index, PRINT_ERROR,
+			 "qbuf fd is not a dmabuf file!!!\n");
+		fput(file_vf);
+		return -EINVAL;
 	}
 	total_get_count++;
 	dp_print(dev->index, PRINT_OTHER, "qbuf file_vf=%px, file_vf->private_data=%px\n",
@@ -1565,24 +1734,47 @@ static long di_process_ioctl(struct file *file,
 	long ret = 0;
 	void __user *argp = (void __user *)arg;
 	struct frame_info_t frame_info;
-	struct di_process_dev *dev = (struct di_process_dev *)file->private_data;
+	struct di_process_dev *dev;
 	int fd;
 
+	if (!file)
+		return -EINVAL;
+
+	dev = (struct di_process_dev *)file->private_data;
+	if (!dev)
+		return -EINVAL;
+
+	mutex_lock(&dev->lock);
 	switch (cmd) {
 	case DI_PROCESS_IOCTL_INIT:
+		if (dev->inited) {
+			dp_print(dev->index, PRINT_ERROR, "already inited\n");
+			ret = -EBUSY;
+			break;
+		}
 		ret = di_process_init(dev);
 		break;
 	case DI_PROCESS_IOCTL_UNINIT:
-		ret = di_process_uninit(dev);
+		if (dev->inited)
+			ret = di_process_uninit(dev);
 		break;
 	case DI_PROCESS_IOCTL_SET_FRAME:
-		if (copy_from_user(&frame_info, argp, sizeof(frame_info)) != 0)
-			return -EFAULT;
+		if (copy_from_user(&frame_info, argp, sizeof(frame_info)) != 0) {
+			ret = -EFAULT;
+			break;
+		}
+		/* check userspace reply buffer before irreversible state changes */
+		if (copy_to_user(argp, &frame_info, sizeof(frame_info)) != 0) {
+			ret = -EFAULT;
+			break;
+		}
 		ret = di_process_set_frame(dev, &frame_info);
 		if (ret != 0 && ret != 3)
-			return ret;
-		if (copy_to_user(argp, &frame_info, sizeof(struct frame_info_t)) != 0)
-			return -EFAULT;
+			break;
+		if (copy_to_user(argp, &frame_info, sizeof(struct frame_info_t)) != 0) {
+			ret = -EFAULT;
+			break;
+		}
 		break;
 	case DI_PROCESS_IOCTL_Q_OUTPUT:
 		if (copy_from_user(&fd, argp, sizeof(u32)) == 0)
@@ -1592,8 +1784,10 @@ static long di_process_ioctl(struct file *file,
 		break;
 
 	default:
-		return -EINVAL;
+		ret = -EINVAL;
+		break;
 	}
+	mutex_unlock(&dev->lock);
 	return ret;
 }
 
@@ -1638,6 +1832,8 @@ static int di_process_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 	}
 	memset(dev, 0, sizeof(struct di_process_dev));
+	mutex_init(&dev->lock);
+	dev->di_index = -1;
 
 	dev->port = port;
 	file->private_data = dev;
@@ -1652,14 +1848,18 @@ static int di_process_open(struct inode *inode, struct file *file)
 static int di_process_release(struct inode *inode, struct file *file)
 {
 	struct di_process_dev *dev = file->private_data;
-	struct di_process_port_s *port = dev->port;
+	struct di_process_port_s *port;
 	int ret = 0;
 
 	pr_info("di process release\n");
 
+	if (!dev)
+		return 0;
+
 	if (iminor(inode) >= di_process_instance_num)
 		return -ENODEV;
 
+	mutex_lock(&dev->lock);
 	if (dev->inited) {
 		dp_print(dev->index, PRINT_ERROR,
 			"no uninit before close, so need uninit first\n");
@@ -1667,9 +1867,12 @@ static int di_process_release(struct inode *inode, struct file *file)
 		if (ret != 0)
 			pr_err("%s, disable fail\n", __func__);
 	}
+	mutex_unlock(&dev->lock);
 
+	port = dev->port;
 	mutex_lock(&di_process_mutex);
-	port->open_count--;
+	if (port->open_count > 0)
+		port->open_count--;
 	mutex_unlock(&di_process_mutex);
 
 	vfree(dev);

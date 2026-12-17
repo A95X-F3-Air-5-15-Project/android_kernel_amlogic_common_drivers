@@ -76,6 +76,7 @@ struct received_frame_t {
 struct di_process_dev {
 	u32 index;
 	struct di_process_port_s *port;
+	struct mutex lock;
 	bool inited;
 	struct task_struct *kthread;
 	bool thread_need_stop;

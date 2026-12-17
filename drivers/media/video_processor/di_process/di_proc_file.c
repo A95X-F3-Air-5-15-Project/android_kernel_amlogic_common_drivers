@@ -16,8 +16,11 @@
  *
  */
 
+#include <linux/module.h>
 #include "di_proc_file.h"
 #include "di_proc_buf_mgr_internal.h"
+
+MODULE_IMPORT_NS(MINIDUMP);
 
 static int di_proc_file_print(int debug_flag, const char *fmt, ...)
 {
@@ -109,8 +112,13 @@ struct file_private_data *di_proc_get_file_private_data(struct file *file_vf,
 	struct uvm_hook_mod_info info;
 	int ret;
 
-	if (!file_vf) {
+	if (!file_vf || !file_vf->private_data) {
 		di_proc_file_print(PRINT_ERROR, "get_file_private_data fail\n");
+		return NULL;
+	}
+
+	if (!is_dma_buf_file(file_vf)) {
+		di_proc_file_print(PRINT_ERROR, "%s: file is not dmabuf\n", __func__);
 		return NULL;
 	}
 
@@ -121,14 +129,18 @@ struct file_private_data *di_proc_get_file_private_data(struct file *file_vf,
 
 	uhmod = uvm_get_hook_mod((struct dma_buf *)(file_vf->private_data),
 				 VF_PROCESS_V4LVIDEO);
-	if (uhmod && uhmod->arg) {
-		file_private_data = uhmod->arg;
+	if (!IS_ERR_OR_NULL(uhmod)) {
+		if (uhmod->arg) {
+			file_private_data = uhmod->arg;
+			uvm_put_hook_mod((struct dma_buf *)(file_vf->private_data),
+					 VF_PROCESS_V4LVIDEO);
+			return file_private_data;
+		}
 		uvm_put_hook_mod((struct dma_buf *)(file_vf->private_data),
 				 VF_PROCESS_V4LVIDEO);
-		return file_private_data;
-	} else if (!alloc_if_null) {
-		return NULL;
 	}
+	if (!alloc_if_null)
+		return NULL;
 
 	file_private_data = vmalloc(sizeof(*file_private_data));
 	if (!file_private_data)
@@ -143,6 +155,13 @@ struct file_private_data *di_proc_get_file_private_data(struct file *file_vf,
 	info.acquire_fence = NULL;
 	ret = uvm_attach_hook_mod((struct dma_buf *)(file_vf->private_data),
 				   &info);
+	if (ret < 0) {
+		di_proc_file_print(PRINT_ERROR,
+				   "%s: uvm_attach_hook_mod fail ret=%d\n",
+				   __func__, ret);
+		vfree(file_private_data);
+		return NULL;
+	}
 	return file_private_data;
 }
 
