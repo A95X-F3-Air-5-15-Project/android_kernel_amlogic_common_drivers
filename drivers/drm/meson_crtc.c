@@ -283,14 +283,19 @@ int meson_crtc_creat_present_fence_ioctl(struct drm_device *dev,
 	amcrtc = to_am_meson_crtc(crtc);
 	pre_fence = &amcrtc->present_fence;
 
-	if (pre_fence->fence) {
-		DRM_DEBUG("fence already created, return!");
-		return -EEXIST;
+	mutex_lock(&amcrtc->present_fence_mutex);
+
+	if (READ_ONCE(pre_fence->fence)) {
+		DRM_DEBUG("fence already created, return!\n");
+		ret = -EEXIST;
+		goto err_unlock;
 	}
 
 	fence = meson_crtc_create_fence(&pre_fence->lock);
-	if (!fence)
-		return -ENOMEM;
+	if (!fence) {
+		ret = -ENOMEM;
+		goto err_unlock;
+	}
 
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) {
@@ -308,18 +313,44 @@ int meson_crtc_creat_present_fence_ioctl(struct drm_device *dev,
 	fd_install(fd, sync_file->file);
 	arg->fd = fd;
 	pre_fence->fd = fd;
-	pre_fence->fence = fence;
 	pre_fence->sync_file = sync_file;
+	/*
+	 * Publish the fence last: the vsync IRQ handler either sees NULL
+	 * or a fully initialised fence.
+	 */
+	smp_wmb();
+	WRITE_ONCE(pre_fence->fence, fence);
 	DRM_DEBUG("%s fd=%d, fence=%px\n", __func__,
 		pre_fence->fd, pre_fence->fence);
 
+	mutex_unlock(&amcrtc->present_fence_mutex);
 	return 0;
 
 err_put_fd:
 	put_unused_fd(fd);
 err_put_fence:
 	dma_fence_put(fence);
+err_unlock:
+	mutex_unlock(&amcrtc->present_fence_mutex);
 	return ret;
+}
+
+static void meson_crtc_destroy(struct drm_crtc *crtc)
+{
+	struct am_meson_crtc *amcrtc = to_am_meson_crtc(crtc);
+	struct am_meson_crtc_present_fence *pre_fence = &amcrtc->present_fence;
+
+	mutex_lock(&amcrtc->present_fence_mutex);
+	if (READ_ONCE(pre_fence->fence)) {
+		DRM_DEBUG("%s: signal pending present fence %px\n",
+			__func__, pre_fence->fence);
+		dma_fence_signal(pre_fence->fence);
+		dma_fence_put(pre_fence->fence);
+		WRITE_ONCE(pre_fence->fence, NULL);
+	}
+	mutex_unlock(&amcrtc->present_fence_mutex);
+
+	drm_crtc_cleanup(crtc);
 }
 
 static int meson_crtc_atomic_get_property(struct drm_crtc *crtc,
@@ -567,7 +598,7 @@ static void meson_crtc_early_unregister(struct drm_crtc *crtc)
 static struct drm_crtc_funcs am_meson_crtc_funcs = {
 	.atomic_destroy_state	= meson_crtc_destroy_state,
 	.atomic_duplicate_state = meson_crtc_duplicate_state,
-	.destroy		= drm_crtc_cleanup,
+	.destroy		= meson_crtc_destroy,
 	.page_flip		= drm_atomic_helper_page_flip,
 	.reset			= meson_crtc_reset,
 	.set_config		= drm_atomic_helper_set_config,
@@ -615,15 +646,14 @@ static void am_meson_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	DRM_DEBUG("%s[%d]:in\n", __func__, amcrtc->crtc_index);
 	old_crtc_state = drm_atomic_get_old_crtc_state(old_atomic_state, crtc);
-	if (!old_crtc_state) {
-		DRM_INFO("%s crtc state is NULL!\n", __func__);
-		return;
-	}
-
-	old_mode = &old_crtc_state->adjusted_mode;
+	if (old_crtc_state)
+		old_mode = &old_crtc_state->adjusted_mode;
+	else
+		old_mode = adjusted_mode;
 
 	if (!adjusted_mode) {
 		DRM_ERROR("meson_crtc_enable NULL mode failed.\n");
+		drm_crtc_vblank_on(crtc);
 		return;
 	}
 	DRM_INFO("%s-[%d] in: new[%s], old[%s], vmode[%d-%d], uboot[%d]\n",
@@ -685,13 +715,21 @@ static void am_meson_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	if (meson_crtc_state->preset_vmode == VMODE_INVALID) {
 		mode = vout_func_validate_vmode(amcrtc->vout_index, name, 0);
-		if (mode == VMODE_MAX) {
-			DRM_ERROR("crtc [%d]: no matched vout mode\n", amcrtc->crtc_index);
-			return;
-		}
 	} else {
 		mode = meson_crtc_state->preset_vmode;
 		DRM_DEBUG("crtc [%d]: preset_vmode %d.\n", amcrtc->crtc_index, mode);
+	}
+
+	if (mode == VMODE_MAX) {
+		DRM_ERROR("crtc [%d]: no matched vout mode %s, fallback to null\n",
+			amcrtc->crtc_index, name);
+		mode = vout_func_validate_vmode(amcrtc->vout_index, "null", 0);
+		if (mode == VMODE_MAX) {
+			DRM_ERROR("crtc [%d]: no fallback vout mode, enable vblank only\n",
+				amcrtc->crtc_index);
+			drm_crtc_vblank_on(crtc);
+			return;
+		}
 	}
 
 	DRM_INFO("%s-[%d]: enable mode %s final vmode %d\n",
@@ -710,13 +748,10 @@ static void am_meson_crtc_atomic_enable(struct drm_crtc *crtc,
 		if (meson_crtc_state->uboot_mode_init)
 			mode |= VMODE_INIT_BIT_MASK;
 
-		if (meson_crtc_state->seamless) {
-			drm_crtc_vblank_on(crtc);
-			return;
+		if (!meson_crtc_state->seamless) {
+			vout_func_set_state(amcrtc->vout_index, mode);
+			vout_func_update_viu(amcrtc->vout_index);
 		}
-
-		vout_func_set_state(amcrtc->vout_index, mode);
-		vout_func_update_viu(amcrtc->vout_index);
 	}
 
 	meson_crtc_state->vmode = mode;
@@ -742,12 +777,10 @@ static void am_meson_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	DRM_INFO("%s-[%d]:in\n", __func__, amcrtc->crtc_index);
 	old_crtc_state = drm_atomic_get_old_crtc_state(old_atomic_state, crtc);
-	if (!old_crtc_state) {
-		DRM_INFO("%s crtc state is NULL!\n", __func__);
-		return;
-	}
-
-	old_mode = &old_crtc_state->adjusted_mode;
+	if (old_crtc_state)
+		old_mode = &old_crtc_state->adjusted_mode;
+	else
+		old_mode = &crtc->mode;
 	drm_crtc_vblank_off(crtc);
 
 	if (crtc->state->event && !crtc->state->active) {
@@ -1238,6 +1271,7 @@ struct am_meson_crtc *meson_crtc_bind(struct meson_drm *priv, int idx)
 	amcrtc->force_crc_chk = 8;
 	atomic_set(&amcrtc->commit_num, 0);
 	mutex_init(&amcrtc->commit_mutex);
+	mutex_init(&amcrtc->present_fence_mutex);
 	spin_lock_init(&amcrtc->present_fence.lock);
 	meson_crtc_init_property(priv->drm, amcrtc);
 	meson_crtc_init_hdmi_eotf_property(priv->drm, amcrtc);

@@ -121,6 +121,8 @@ struct am_meson_crtc {
 
 	/*present fence*/
 	struct am_meson_crtc_present_fence present_fence;
+	/*serialize present fence creation/replacement/cleanup*/
+	struct mutex present_fence_mutex;
 
 	/*commit*/
 	struct mutex commit_mutex;

@@ -1454,19 +1454,30 @@ static int meson_plane_atomic_check(struct drm_plane *plane,
 		plane_info->status_changed = 1;
 	}
 
-	ret = meson_plane_fb_check(plane, state, plane_info);
-	if (ret < 0) {
+	if (!state->fb || !state->crtc) {
 		plane_info->enable = 0;
-		DRM_DEBUG("plane%d fb is NULL,disable the plane!\n",
+		DRM_DEBUG("plane%d fb/crtc is NULL, disable the plane!\n",
 			  plane_info->plane_index);
 		return 0;
 	}
+	ret = meson_plane_fb_check(plane, state, plane_info);
+	if (ret < 0) {
+		plane_info->enable = 0;
+		DRM_INFO("plane%d fb check failed (%d)\n",
+			 plane_info->plane_index, ret);
+		return ret;
+	}
 	ret = meson_plane_get_fb_info(plane, state, plane_info);
-	if (ret < 0 || plane_info->src_w > MESON_OSD_INPUT_W_LIMIT ||
+	if (ret < 0) {
+		plane_info->enable = 0;
+		return ret;
+	}
+	if (plane_info->src_w > MESON_OSD_INPUT_W_LIMIT ||
 	    plane_info->src_w == 0) {
 		plane_info->enable = 0;
-		DRM_DEBUG("fb is invalid, disable plane[%d].\n", plane_info->src_w);
-		return ret;
+		DRM_INFO("plane%d invalid src_w %d\n",
+			 plane_info->plane_index, plane_info->src_w);
+		return -EINVAL;
 	}
 
 	if (old_plane_info) {
@@ -1555,18 +1566,29 @@ static int meson_video_plane_atomic_check(struct drm_plane *plane,
 		plane_info->status_changed = 1;
 	}
 
-	ret = meson_video_plane_fb_check(plane, state, plane_info);
-	if (ret < 0) {
+	if (!state->fb || !state->crtc) {
 		plane_info->enable = 0;
-		DRM_DEBUG("plane%d fb is NULL,disable the plane!\n",
+		DRM_DEBUG("plane%d fb/crtc is NULL, disable the plane!\n",
 			  plane_info->plane_index);
 		return 0;
 	}
+	ret = meson_video_plane_fb_check(plane, state, plane_info);
+	if (ret < 0) {
+		plane_info->enable = 0;
+		DRM_INFO("video plane%d fb check failed (%d)\n",
+			 plane_info->plane_index, ret);
+		return ret;
+	}
 	ret = meson_video_plane_get_fb_info(plane, state, plane_info);
-	if (ret < 0 ||
-	    plane_info->src_w == 0) {
+	if (ret < 0) {
 		plane_info->enable = 0;
 		return ret;
+	}
+	if (plane_info->src_w == 0) {
+		plane_info->enable = 0;
+		DRM_INFO("video plane%d invalid src_w 0\n",
+			 plane_info->plane_index);
+		return -EINVAL;
 	}
 
 	plane_info->enable = 1;
