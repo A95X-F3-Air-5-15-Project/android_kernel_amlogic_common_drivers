@@ -113,10 +113,16 @@ static int mediaproxy_get_fifo(enum mp_role_e type, int size)
 				//alloc new file
 				mediaproxy->p_fifo[i] =
 						kzalloc(sizeof(struct mediaproxy_fifo), GFP_KERNEL);
+				if (!mediaproxy->p_fifo[i]) {
+					pr_err("Failed to alloc p_fifo[%d]\n", i);
+					return idx;
+				}
 				ret = kfifo_alloc(&mediaproxy->p_fifo[i]->msg_kfifo,
 						KFIFO_MAX_SIZE, GFP_KERNEL);
 				if (ret) {
 					pr_err("Failed to alloc kfifo size:[%d]\n", size);
+					kfree(mediaproxy->p_fifo[i]);
+					mediaproxy->p_fifo[i] = NULL;
 					return idx;
 				}
 				mediaproxy->p_fifo[i]->state = MP_FIFO_USED;
@@ -156,10 +162,16 @@ static int mediaproxy_get_fifo(enum mp_role_e type, int size)
 				//alloc new file
 				mediaproxy->c_fifo[i] =
 						kzalloc(sizeof(struct mediaproxy_fifo), GFP_KERNEL);
+				if (!mediaproxy->c_fifo[i]) {
+					pr_err("Failed to alloc c_fifo[%d]\n", i);
+					return idx;
+				}
 				ret = kfifo_alloc(&mediaproxy->c_fifo[i]->msg_kfifo,
 								KFIFO_MAX_SIZE, GFP_KERNEL);
 				if (ret) {
 					pr_err("Failed to alloc kfifo size:[%d]\n", size);
+					kfree(mediaproxy->c_fifo[i]);
+					mediaproxy->c_fifo[i] = NULL;
 					return idx;
 				}
 				mediaproxy->c_fifo[i]->state = MP_FIFO_USED;
@@ -361,6 +373,7 @@ int mediaproxy_open(struct inode *inode, struct file *filp)
 	ret = session_creat((void **)&filp->private_data, "app");
 	if (ret) {
 		pr_err("Failed to creat session\n");
+		module_put(THIS_MODULE);
 		return ret;
 	}
 	return 0;
@@ -371,6 +384,10 @@ int mediaproxy_release(struct inode *inode, struct file *filp)
 	struct mediaproxy_session *session = filp->private_data;
 
 	pr_info("release session\n");
+	if (!session) {
+		module_put(THIS_MODULE);
+		return 0;
+	}
 	if (session->session_id >= 0) {
 		//not disconnect, get lock
 		struct mutex *lock = session->lock;
@@ -425,23 +442,32 @@ static int mediaproxy_connect(enum mp_role_e role, u32 fifo_len, struct mediapro
 		mutex_lock(&mediaproxy->p_lock);
 		for (i = 0; i < MAX_SESSION; i++) {
 			if (!mediaproxy->producers[i]) {
+				ret = kfifo_alloc(&session->msg_kfifo,
+						fifo_len, GFP_KERNEL);
+				if (ret) {
+					pr_err("Failed to alloc size:[%d]\n", fifo_len);
+					break;
+				}
+				ret = mediaproxy_get_fifo(role, fifo_len);
+				if (ret < 0) {
+					pr_err("producer [%s] can not got fifo\n",
+						session->module_name);
+					kfifo_free(&session->msg_kfifo);
+					break;
+				}
+				session->fifo_idx = ret;
 				session->session_id = i;
 				session->role = role;
 				session->lock = &mediaproxy->p_lock;
 				session->session_entry = mediaproxy->producers;
 				mediaproxy->producers[i] = session;
-				ret = kfifo_alloc(&session->msg_kfifo, fifo_len, GFP_KERNEL);
-				if (ret)
-					pr_err("Failed to alloc size:[%d]\n", fifo_len);
-				session->fifo_idx = mediaproxy_get_fifo(role, fifo_len);
+				mediaproxy->p_fifo[session->fifo_idx]->subscribe_msg_type =
+					session->subscribe_msg_type;
+				strncpy(mediaproxy->p_fifo[session->fifo_idx]->module_name,
+					session->module_name, STR_MAX_SIZE - 1);
 				pr_info("Session %s-%d is connected fifo idx [%d]\n",
-				MP_ROLE_STRING(role), session->session_id, session->fifo_idx);
-				if (session->fifo_idx >= 0) {
-					mediaproxy->p_fifo[session->fifo_idx]->subscribe_msg_type =
-						session->subscribe_msg_type;
-					strncpy(mediaproxy->p_fifo[session->fifo_idx]->module_name,
-						session->module_name, STR_MAX_SIZE - 1);
-				}
+					MP_ROLE_STRING(role), session->session_id,
+					session->fifo_idx);
 				break;
 			}
 		}
@@ -455,22 +481,27 @@ static int mediaproxy_connect(enum mp_role_e role, u32 fifo_len, struct mediapro
 		mutex_lock(&mediaproxy->c_lock);
 		for (i = 0; i < MAX_SESSION; i++) {
 			if (!mediaproxy->consumers[i]) {
+				ret = mediaproxy_get_fifo(role, fifo_len);
+				if (ret < 0) {
+					pr_err("consumer [%s] can not got fifo\n",
+						session->module_name);
+					break;
+				}
+				session->fifo_idx = ret;
 				session->session_id = i;
 				session->role = role;
 				session->lock = &mediaproxy->c_lock;
 				session->session_entry = mediaproxy->consumers;
 				mediaproxy->consumers[i] = session;
 				mediaproxy->has_consumer++;
-				session->fifo_idx = mediaproxy_get_fifo(role, fifo_len);
+				mediaproxy->c_fifo[session->fifo_idx]->subscribe_msg_type =
+					session->subscribe_msg_type;
+				strncpy(mediaproxy->c_fifo[session->fifo_idx]->module_name,
+					session->module_name, STR_MAX_SIZE - 1);
 				wake_up_interruptible(&mediaproxy->transfer_queue);
 				pr_info("Session %s-%d is connected fifo idx [%d]\n",
-				MP_ROLE_STRING(role), session->session_id, session->fifo_idx);
-				if (session->fifo_idx >= 0) {
-					mediaproxy->c_fifo[session->fifo_idx]->subscribe_msg_type =
-						session->subscribe_msg_type;
-					strncpy(mediaproxy->c_fifo[session->fifo_idx]->module_name,
-						session->module_name, STR_MAX_SIZE - 1);
-				}
+					MP_ROLE_STRING(role), session->session_id,
+					session->fifo_idx);
 				break;
 			}
 		}
@@ -493,6 +524,10 @@ static int mediaproxy_disconnect(struct mediaproxy_session *session)
 		pr_info("Session or lock is null when disconnected\n");
 		return 0;
 	}
+	if (session->session_id < 0 || session->session_id >= MAX_SESSION ||
+	    !session->session_entry || session->fifo_idx < 0 ||
+	    session->fifo_idx >= MAX_SESSION)
+		return -EINVAL;
 	mutex_lock(session->lock);
 	session->session_entry[session->session_id] = NULL;
 	if (session->role == MP_ROLE_CONSUMER)
@@ -786,32 +821,30 @@ int media_proxy_produce_init(void **handle, char *module_name, u32 msg_type)
 	struct mediaproxy_session *session;
 	pr_err("mediaproxy produce init [%s]\n", module_name);
 	ret = session_creat(handle, module_name);
-	if (*handle) {
-		session = *handle;
-		pr_err("mediaproxy produce start connect\n");
-		c_ret = mediaproxy_connect(MP_ROLE_PRODUCER, KFIFO_MAX_SIZE, session);
-		//connect error,free session
-		if (c_ret != 0) {
-			pr_err("mediaproxy produce creat and connect error\n");
-			kfree(*handle);
-			*handle = NULL;
-			ret = -1;
-		} else {
-			pr_err("mediaproxy produce connect [%d]\n", session->fifo_idx);
-			session->subscribe_msg_type = msg_type;
-			if (session->fifo_idx >= 0) {
-				//had connect buf not subscribe or need update msg type
-				mediaproxy->p_fifo[session->fifo_idx]->subscribe_msg_type =
-					msg_type;
-			}
-			pr_info("mediaproxy produce msg type :0x%x  module_name:%s\n",
-			msg_type, module_name);
-		}
-	} else {
+	if (ret || !*handle) {
 		pr_err("mediaproxy handle creat error\n");
 		return -1;
 	}
-	return ret;
+	session = *handle;
+	pr_err("mediaproxy produce start connect\n");
+	c_ret = mediaproxy_connect(MP_ROLE_PRODUCER, KFIFO_MAX_SIZE, session);
+	//connect error,free session
+	if (c_ret != 0) {
+		pr_err("mediaproxy produce creat and connect error\n");
+		kfree(session);
+		*handle = NULL;
+		return -1;
+	}
+	pr_err("mediaproxy produce connect [%d]\n", session->fifo_idx);
+	session->subscribe_msg_type = msg_type;
+	if (session->fifo_idx >= 0) {
+		//had connect buf not subscribe or need update msg type
+		mediaproxy->p_fifo[session->fifo_idx]->subscribe_msg_type =
+			msg_type;
+	}
+	pr_info("mediaproxy produce msg type :0x%x  module_name:%s\n",
+		msg_type, module_name);
+	return 0;
 }
 EXPORT_SYMBOL(media_proxy_produce_init);
 
@@ -894,34 +927,31 @@ int media_proxy_consumer_init(void **handle, char *module_name, u32 msg_type)
 
 	pr_info("mediaproxy consumer init [%s]\n", module_name);
 	ret = session_creat(handle, module_name);
-
-	if (*handle) {
-		session = *handle;
-		pr_info("mediaproxy consumer init [%s] connect\n", module_name);
-
-		c_ret = mediaproxy_connect(MP_ROLE_CONSUMER, KFIFO_MAX_SIZE, session);
-		//connect error,free session
-		if (c_ret != 0) {
-			pr_err("mediaproxy consumer creat and connect error\n");
-			kfree(*handle);
-			*handle = NULL;
-			ret = -1;
-		} else {
-			session->subscribe_msg_type = msg_type;
-			update_subscribe_msg_type();
-			if (session->fifo_idx >= 0) {
-				//had connect buf not subscribe or need update msg type
-				mediaproxy->c_fifo[session->fifo_idx]->subscribe_msg_type =
-					msg_type;
-			}
-			pr_info("mediaproxy consumer msg type :0x%x module_name:%s\n",
-				msg_type, module_name);
-		}
-	} else {
+	if (ret || !*handle) {
 		pr_err("mediaproxy handle creat error\n");
 		return -1;
 	}
-	return ret;
+	session = *handle;
+	pr_info("mediaproxy consumer init [%s] connect\n", module_name);
+
+	c_ret = mediaproxy_connect(MP_ROLE_CONSUMER, KFIFO_MAX_SIZE, session);
+	//connect error,free session
+	if (c_ret != 0) {
+		pr_err("mediaproxy consumer creat and connect error\n");
+		kfree(session);
+		*handle = NULL;
+		return -1;
+	}
+	session->subscribe_msg_type = msg_type;
+	update_subscribe_msg_type();
+	if (session->fifo_idx >= 0) {
+		//had connect buf not subscribe or need update msg type
+		mediaproxy->c_fifo[session->fifo_idx]->subscribe_msg_type =
+			msg_type;
+	}
+	pr_info("mediaproxy consumer msg type :0x%x module_name:%s\n",
+		msg_type, module_name);
+	return 0;
 }
 EXPORT_SYMBOL(media_proxy_consumer_init);
 
@@ -1040,12 +1070,18 @@ static ssize_t send_event_thread_store(struct class *class,
 			kthread_stop(di_thread);
 			di_thread = NULL;
 		}
-		if (k_dec_producer_session)
+		if (k_dec_producer_session) {
 			media_proxy_produce_deinit(k_dec_producer_session);
-		if (k_di_producer_session)
+			k_dec_producer_session = NULL;
+		}
+		if (k_di_producer_session) {
 			media_proxy_produce_deinit(k_di_producer_session);
-		if (k_dec_cus_session)
+			k_di_producer_session = NULL;
+		}
+		if (k_dec_cus_session) {
 			media_proxy_consumer_deinit(k_dec_cus_session);
+			k_dec_cus_session = NULL;
+		}
 	}
 	return size;
 }
