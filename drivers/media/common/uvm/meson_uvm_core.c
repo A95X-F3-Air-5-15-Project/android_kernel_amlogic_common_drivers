@@ -39,6 +39,7 @@ module_param(force_skip_realloc, int, 0644);
 	} while (0)
 
 static void uvm_hook_mod_release(struct kref *kref);
+static void uvm_hook_mod_free(struct uvm_hook_mod *uhmod);
 static struct uvm_hook_mod *uvm_find_hook_mod(struct uvm_handle *handle,
 					      int type);
 
@@ -180,6 +181,7 @@ static void meson_uvm_unmap_dma_buf(struct dma_buf_attachment *attachment,
 static void meson_uvm_release(struct dma_buf *dmabuf)
 {
 	struct uvm_hook_mod *uhmod, *uhtmp;
+	LIST_HEAD(free_list);
 
 	struct uvm_handle *handle = dmabuf->priv;
 	struct uvm_alloc *ua = handle->ua;
@@ -189,11 +191,21 @@ static void meson_uvm_release(struct dma_buf *dmabuf)
 	if (ua->free)
 		ua->free(ua->obj);
 
+	mutex_lock(&handle->lock);
 	list_for_each_entry_safe(uhmod, uhtmp, &handle->mod_attached, list) {
 		UVM_PRINTK(UVM_INFO, "%s uhmod:%p uhmod_ref:%u n_attached_mod:%zu\n",
 			__func__, uhmod, kref_read(&uhmod->ref), handle->n_mod_attached);
-		kref_put(&uhmod->ref, uvm_hook_mod_release);
+		if (kref_put(&uhmod->ref, uvm_hook_mod_release))
+			list_add_tail(&uhmod->list, &free_list);
+		else
+			list_del_init(&uhmod->list);
 		handle->n_mod_attached--;
+	}
+	mutex_unlock(&handle->lock);
+
+	list_for_each_entry_safe(uhmod, uhtmp, &free_list, list) {
+		list_del_init(&uhmod->list);
+		uvm_hook_mod_free(uhmod);
 	}
 
 	UVM_PRINTK(UVM_INFO, "%s handle->ref %u\n", __func__, kref_read(&handle->ref));
@@ -851,6 +863,7 @@ int meson_uvm_getinfo(struct dma_buf *dmabuf,
 {
 	struct uvm_handle *handle;
 	struct uvm_hook_mod *uhmod = NULL;
+	bool do_free = false;
 	int ret = 0;
 
 	UVM_PRINTK(UVM_DBG, "%s: dmabuf=%p, mode_type=%d\n",
@@ -869,17 +882,26 @@ int meson_uvm_getinfo(struct dma_buf *dmabuf,
 
 	mutex_lock(&handle->lock);
 	uhmod = uvm_find_hook_mod(handle, mode_type);
+	if (uhmod)
+		kref_get(&uhmod->ref);
 	mutex_unlock(&handle->lock);
 
-	if (uhmod) {
-		ret = uhmod->getinfo(uhmod->arg, buf);
-		if (ret < 0)
-			return -EINVAL;
-		return 0;
+	if (!uhmod) {
+		UVM_PRINTK(UVM_DBG, "%s %px, %d.\n", __func__, uhmod, mode_type);
+		return -EINVAL;
 	}
-	UVM_PRINTK(UVM_DBG, "%s %px, %d.\n", __func__, uhmod, mode_type);
 
-	return -EINVAL;
+	ret = uhmod->getinfo(uhmod->arg, buf);
+
+	mutex_lock(&handle->lock);
+	do_free = kref_put(&uhmod->ref, uvm_hook_mod_release);
+	mutex_unlock(&handle->lock);
+	if (do_free)
+		uvm_hook_mod_free(uhmod);
+
+	if (ret < 0)
+		return -EINVAL;
+	return 0;
 }
 EXPORT_SYMBOL(meson_uvm_getinfo);
 
@@ -927,6 +949,7 @@ int meson_uvm_setinfo(struct dma_buf *dmabuf,
 {
 	struct uvm_handle *handle;
 	struct uvm_hook_mod *uhmod = NULL;
+	bool do_free = false;
 	int ret = 0;
 
 	if (IS_ERR_OR_NULL(dmabuf)) {
@@ -945,17 +968,25 @@ int meson_uvm_setinfo(struct dma_buf *dmabuf,
 		return 0;
 	mutex_lock(&handle->lock);
 	uhmod = uvm_find_hook_mod(handle, mode_type);
+	if (uhmod)
+		kref_get(&uhmod->ref);
 	mutex_unlock(&handle->lock);
-	if (uhmod) {
-		ret = uhmod->setinfo(uhmod->arg, buf);
-		if (ret < 0)
-			return -EINVAL;
-		return 0;
+	if (!uhmod) {
+		UVM_PRINTK(UVM_DBG, "%s %px, %d.\n", __func__, uhmod, mode_type);
+		return -EINVAL;
 	}
 
-	UVM_PRINTK(UVM_DBG, "%s %px, %d.\n", __func__, uhmod, mode_type);
+	ret = uhmod->setinfo(uhmod->arg, buf);
 
-	return -EINVAL;
+	mutex_lock(&handle->lock);
+	do_free = kref_put(&uhmod->ref, uvm_hook_mod_release);
+	mutex_unlock(&handle->lock);
+	if (do_free)
+		uvm_hook_mod_free(uhmod);
+
+	if (ret < 0)
+		return -EINVAL;
+	return 0;
 }
 EXPORT_SYMBOL(meson_uvm_setinfo);
 
@@ -1028,10 +1059,14 @@ static void uvm_hook_mod_release(struct kref *kref)
 	UVM_PRINTK(UVM_DBG, "%s called, entry=%px, uhmod:%px\n",
 		__func__, &uhmod->list, uhmod);
 
-	list_del(&uhmod->list);
+	list_del_init(&uhmod->list);
+}
 
+static void uvm_hook_mod_free(struct uvm_hook_mod *uhmod)
+{
 	UVM_PRINTK(UVM_DBG, "call uhmod->free:%p start\n", uhmod->free);
-	uhmod->free(uhmod->arg);
+	if (uhmod->free)
+		uhmod->free(uhmod->arg);
 	UVM_PRINTK(UVM_DBG, "call uhmod->free end and free uhomd\n");
 	kfree(uhmod);
 }
@@ -1040,6 +1075,7 @@ int uvm_put_hook_mod(struct dma_buf *dmabuf, int type)
 {
 	struct uvm_handle *handle;
 	struct uvm_hook_mod *uhmod = NULL;
+	bool do_free = false;
 	int ret = 0;
 
 	UVM_PRINTK(MUA_INFO, "%s, mod_type:%d %s called.\n", __func__, type, current->comm);
@@ -1064,6 +1100,8 @@ int uvm_put_hook_mod(struct dma_buf *dmabuf, int type)
 			UVM_PRINTK(UVM_DBG, "%s before kref_put uhmod:%p, dmabuf:%p ref:%u\n",
 				__func__, uhmod, dmabuf, kref_read(&uhmod->ref));
 			ret = kref_put(&uhmod->ref, uvm_hook_mod_release);
+			if (ret)
+				do_free = true;
 			handle->flags &= ~BIT(UVM_DETACH_FLAG);
 		} else {
 			UVM_PRINTK(UVM_DBG, "%s, uhmod is NULL! can not find the match uhmod\n",
@@ -1073,6 +1111,8 @@ int uvm_put_hook_mod(struct dma_buf *dmabuf, int type)
 	}
 
 	mutex_unlock(&handle->lock);
+	if (do_free)
+		uvm_hook_mod_free(uhmod);
 	return ret;
 }
 EXPORT_SYMBOL(uvm_put_hook_mod);

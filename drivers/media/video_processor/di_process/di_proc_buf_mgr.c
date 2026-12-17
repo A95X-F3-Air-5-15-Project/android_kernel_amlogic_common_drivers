@@ -39,6 +39,7 @@ u32 dp_buf_mgr_print_flag;
 u32 di_proc_enable;
 
 static DEFINE_MUTEX(buf_mgr_mutex);
+static DEFINE_MUTEX(buf_mgr_list_mutex);
 
 static int dp_buf_print(struct dp_buf_mgr_t *mgr, int debug_flag, const char *fmt, ...)
 {
@@ -144,6 +145,16 @@ static struct vframe_s *get_vf_from_file(struct dp_buf_mgr_t *buf_mgr,
 }
 
 int vf_ref_count_dec(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref);
+static bool vf_ref_count_dec_locked(struct dp_buf_mgr_t *buf_mgr,
+				    struct vf_ref_t *vf_ref,
+				    struct file **recycle_file);
+static void pop_from_ref_list_locked(struct dp_buf_mgr_t *buf_mgr,
+				     struct vf_ref_t *vf_ref);
+static void print_all_in_ref_list_locked(struct dp_buf_mgr_t *buf_mgr);
+static struct vf_ref_t *get_ref_from_list_locked(struct dp_buf_mgr_t *buf_mgr,
+						struct vframe_s *vf);
+static struct vf_ref_t *get_ref1_from_list_locked(struct dp_buf_mgr_t *buf_mgr,
+						 struct vf_ref_t *vf_ref);
 
 /**
  * @brief  push_to_ref_list  put vf to disp list
@@ -160,29 +171,49 @@ int push_to_ref_list(struct dp_buf_mgr_t *buf_mgr, struct vframe_s *vf, struct f
 	 */
 	int i, j;
 	struct vf_ref_t *vf_ref = NULL;
+	struct vf_ref_t *ref1;
+	struct vf_ref_t *ref2;
+	struct file *recycle[2];
+	int nr_recycle = 0;
+
+	if (!buf_mgr || !vf)
+		return -1;
 
 	j = 0;
 	while (1) {
+		mutex_lock(&buf_mgr_list_mutex);
 		for (i = 0; i < VF_LIST_COUNT; i++) {
-			if (!atomic_read(&buf_mgr->ref_list[i].on_use))
+			if (!atomic_read(&buf_mgr->ref_list[i].on_use) &&
+			    !atomic_cmpxchg(&buf_mgr->ref_list[i].on_use, 0, 1))
 				break;
 		}
-		if (i == VF_LIST_COUNT) {
-			j++;
-			if (j > WAIT_DISP_Q_TIMEOUT) {
-				dp_buf_print(buf_mgr, PRINT_ERROR,
-					"disp_q is full, wait timeout!\n");
-				return -1;
-			}
-			usleep_range(1000 * list_q_wait, 1000 * (list_q_wait + 1));
-			dp_buf_print(buf_mgr, PRINT_ERROR, "disp_q is full!!! need wait =%d\n", j);
-			continue;
-		} else {
+		if (i < VF_LIST_COUNT)
 			break;
+		mutex_unlock(&buf_mgr_list_mutex);
+		j++;
+		if (j > WAIT_DISP_Q_TIMEOUT) {
+			dp_buf_print(buf_mgr, PRINT_ERROR,
+				"disp_q is full, wait timeout!\n");
+			return -1;
 		}
+		usleep_range(1000 * list_q_wait, 1000 * (list_q_wait + 1));
+		dp_buf_print(buf_mgr, PRINT_ERROR, "disp_q is full!!! need wait =%d\n", j);
 	}
 	vf_ref = &buf_mgr->ref_list[i];
-	atomic_set(&vf_ref->on_use, true);
+	vf_ref->index = -1;
+	vf_ref->frame_index = -1;
+	vf_ref->vf = NULL;
+	vf_ref->ref_count = 0;
+	vf_ref->ref_number = 0;
+	vf_ref->ref_other_number = 0;
+	vf_ref->file = NULL;
+	vf_ref->di_processed = false;
+	vf_ref->buf_mgr_reset_id = 0;
+	vf_ref->qbuf_id = 0;
+
+	ref1 = buf_mgr->ref_list_1;
+	ref2 = buf_mgr->ref_list_2;
+
 	vf_ref->vf = vf;
 	vf_ref->frame_index = vf->frame_index;
 	if (vf->type & VIDTYPE_INTERLACE) {
@@ -197,15 +228,13 @@ int push_to_ref_list(struct dp_buf_mgr_t *buf_mgr, struct vframe_s *vf, struct f
 			vf_ref->ref_other_number = 3;
 		}
 
-		if (buf_mgr->ref_list_1 &&
-			!(buf_mgr->ref_list_1->vf->type & VIDTYPE_INTERLACE)) {
+		if (ref1 && !(ref1->vf->type & VIDTYPE_INTERLACE)) {
 			vf_ref->ref_other_number = 2;
 			dp_buf_print(buf_mgr, PRINT_OTHER, "P->I\n");
 		}
 
-		if ((buf_mgr->ref_list_1 && buf_mgr->ref_list_1->vf->type & VIDTYPE_INTERLACE) &&
-			(buf_mgr->ref_list_2 &&
-			!(buf_mgr->ref_list_2->vf->type & VIDTYPE_INTERLACE))) {
+		if ((ref1 && (ref1->vf->type & VIDTYPE_INTERLACE)) &&
+			(ref2 && !(ref2->vf->type & VIDTYPE_INTERLACE))) {
 			vf_ref->ref_other_number = 2;
 			dp_buf_print(buf_mgr, PRINT_OTHER, "P->I->I\n");
 		}
@@ -221,13 +250,16 @@ int push_to_ref_list(struct dp_buf_mgr_t *buf_mgr, struct vframe_s *vf, struct f
 			vf_ref->ref_other_number = 2;
 		}
 
-		if (buf_mgr->ref_list_1 && buf_mgr->ref_list_1->vf->type & VIDTYPE_INTERLACE) {
-			vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_1);
+		if (ref1 && (ref1->vf->type & VIDTYPE_INTERLACE)) {
+			vf_ref_count_dec_locked(buf_mgr, ref1, &recycle[nr_recycle]);
+			if (recycle[nr_recycle])
+				nr_recycle++;
 			dp_buf_print(buf_mgr, PRINT_OTHER, "I->P: ref_list_1 count need -1\n");
 
-			if (buf_mgr->ref_list_2 &&
-				buf_mgr->ref_list_2->vf->type & VIDTYPE_INTERLACE) {
-				vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_2);
+			if (ref2 && (ref2->vf->type & VIDTYPE_INTERLACE)) {
+				vf_ref_count_dec_locked(buf_mgr, ref2, &recycle[nr_recycle]);
+				if (recycle[nr_recycle])
+					nr_recycle++;
 				dp_buf_print(buf_mgr, PRINT_OTHER, "I->P: ref_list_2 count -1\n");
 			}
 		}
@@ -241,18 +273,30 @@ int push_to_ref_list(struct dp_buf_mgr_t *buf_mgr, struct vframe_s *vf, struct f
 	buf_mgr->ref_list_1 = vf_ref;
 	dp_buf_print(buf_mgr, PRINT_OTHER, "%s, i =%d, ref_count=%d, other=%d\n",
 		__func__, i, vf_ref->ref_count, vf_ref->ref_other_number);
+	mutex_unlock(&buf_mgr_list_mutex);
+
+	for (i = 0; i < nr_recycle; i++) {
+		if (recycle[i])
+			buf_mgr->recycle_buffer_cb(buf_mgr->caller_data,
+				recycle[i], buf_mgr->instance_id);
+	}
 
 	return 0;
 }
 
-void pop_from_ref_list(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
+static void pop_from_ref_list_locked(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
 {
 	dp_buf_print(buf_mgr, PRINT_OTHER, "%s frame_index=%d\n", __func__, vf_ref->frame_index);
+	if (buf_mgr->ref_list_1 == vf_ref)
+		buf_mgr->ref_list_1 = NULL;
+	if (buf_mgr->ref_list_2 == vf_ref)
+		buf_mgr->ref_list_2 = NULL;
 	vf_ref->index = -1;
 	vf_ref->frame_index = -1;
 	vf_ref->vf = NULL;
 	vf_ref->ref_count = 0;
 	vf_ref->ref_number = 0;
+	vf_ref->ref_other_number = 0;
 	vf_ref->file = NULL;
 	vf_ref->di_processed = false;
 	//vf_ref->recycle_buffer_cb = NULL;
@@ -261,7 +305,7 @@ void pop_from_ref_list(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
 	atomic_set(&vf_ref->on_use, false);
 }
 
-static void print_all_in_ref_list(struct dp_buf_mgr_t *buf_mgr)
+static void print_all_in_ref_list_locked(struct dp_buf_mgr_t *buf_mgr)
 {
 	int i;
 
@@ -282,24 +326,20 @@ static void print_all_in_ref_list(struct dp_buf_mgr_t *buf_mgr)
 	dp_buf_print(buf_mgr, PRINT_OTHER, "print ref list out\n");
 }
 
-struct vf_ref_t *get_ref_from_list(struct dp_buf_mgr_t *buf_mgr, struct vframe_s *vf)
+static struct vf_ref_t *get_ref_from_list_locked(struct dp_buf_mgr_t *buf_mgr,
+						 struct vframe_s *vf)
 {
 	int i;
 	struct vf_ref_t *vf_ref = NULL;
 
 	for (i = 0; i < VF_LIST_COUNT; i++) {
-		if (buf_mgr->ref_list[i].vf == vf)
+		if (atomic_read(&buf_mgr->ref_list[i].on_use) &&
+		    buf_mgr->ref_list[i].vf == vf)
 			break;
 	}
 	if (i == VF_LIST_COUNT) {
 		dp_buf_print(buf_mgr, PRINT_OTHER, "%s get ref fail\n", __func__);
-		print_all_in_ref_list(buf_mgr);
-		return NULL;
-	}
-
-	if (!atomic_read(&buf_mgr->ref_list[i].on_use)) {
-		dp_buf_print(buf_mgr, PRINT_ERROR, "%s get ref fail: on_use is false\n",  __func__);
-		print_all_in_ref_list(buf_mgr);
+		print_all_in_ref_list_locked(buf_mgr);
 		return NULL;
 	}
 
@@ -308,39 +348,57 @@ struct vf_ref_t *get_ref_from_list(struct dp_buf_mgr_t *buf_mgr, struct vframe_s
 	if (vf->frame_index != vf_ref->frame_index) {
 		dp_buf_print(buf_mgr, PRINT_ERROR, "%s err: %d %d\n",
 			__func__, vf->frame_index, vf_ref->frame_index);
-		print_all_in_ref_list(buf_mgr);
+		print_all_in_ref_list_locked(buf_mgr);
 	}
 	return vf_ref;
 }
 
-struct vf_ref_t *get_ref1_from_list(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
+struct vf_ref_t *get_ref_from_list(struct dp_buf_mgr_t *buf_mgr, struct vframe_s *vf)
+{
+	struct vf_ref_t *vf_ref;
+
+	if (!buf_mgr || !vf)
+		return NULL;
+	mutex_lock(&buf_mgr_list_mutex);
+	vf_ref = get_ref_from_list_locked(buf_mgr, vf);
+	mutex_unlock(&buf_mgr_list_mutex);
+	return vf_ref;
+}
+
+static struct vf_ref_t *get_ref1_from_list_locked(struct dp_buf_mgr_t *buf_mgr,
+						  struct vf_ref_t *vf_ref)
 {
 	int i;
 	struct vf_ref_t *vf_ref1 = NULL;
 
+	if (!vf_ref)
+		return NULL;
 	for (i = 0; i < VF_LIST_COUNT; i++) {
-		if ((buf_mgr->ref_list[i].index + 1 == vf_ref->index) &&
-			buf_mgr->ref_list[i].buf_mgr_reset_id == vf_ref->buf_mgr_reset_id)
+		if (atomic_read(&buf_mgr->ref_list[i].on_use) &&
+		    (buf_mgr->ref_list[i].index + 1 == vf_ref->index) &&
+		    buf_mgr->ref_list[i].buf_mgr_reset_id == vf_ref->buf_mgr_reset_id)
 			break;
 	}
 	if (i == VF_LIST_COUNT) {
 		dp_buf_print(buf_mgr, PRINT_ERROR, "get ref1 fail, not find ref, frame_index=%d\n",
 			vf_ref->frame_index);
-		print_all_in_ref_list(buf_mgr);
-		return NULL;
-	}
-
-	if (!atomic_read(&buf_mgr->ref_list[i].on_use)) {
-		dp_buf_print(buf_mgr, PRINT_ERROR,
-			"on_use is false i=%d, index=%d, vf_ref->frame_index=%d, frame_index=%d\n",
-			i, buf_mgr->ref_list[i].index,
-			vf_ref->frame_index, vf_ref->vf->frame_index);
-		print_all_in_ref_list(buf_mgr);
+		print_all_in_ref_list_locked(buf_mgr);
 		return NULL;
 	}
 
 	vf_ref1 = &buf_mgr->ref_list[i];
+	return vf_ref1;
+}
 
+struct vf_ref_t *get_ref1_from_list(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
+{
+	struct vf_ref_t *vf_ref1;
+
+	if (!buf_mgr || !vf_ref)
+		return NULL;
+	mutex_lock(&buf_mgr_list_mutex);
+	vf_ref1 = get_ref1_from_list_locked(buf_mgr, vf_ref);
+	mutex_unlock(&buf_mgr_list_mutex);
 	return vf_ref1;
 }
 
@@ -426,6 +484,9 @@ int buf_mgr_to_file(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 	bool attached = false;
 	int ret;
 
+	if (!buf_mgr || !file)
+		return -EINVAL;
+
 	dmabuf = (struct dma_buf *)(file->private_data);
 	if (!dmabuf) {
 		dp_buf_print(buf_mgr, PRINT_ERROR, "dmabuf is NULL\n");
@@ -436,17 +497,16 @@ int buf_mgr_to_file(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 		uvm_di_mgr = vmalloc(sizeof(*uvm_di_mgr));
 		dp_buf_print(buf_mgr, PRINT_OTHER, "attach:PROCESS_DI_MGR\n");
 		if (!uvm_di_mgr) {
-			dma_buf_put(dmabuf);
+			dp_buf_print(buf_mgr, PRINT_ERROR, "attach: vmalloc fail\n");
 			return -ENOMEM;
 		}
 	} else {
+		uvm_di_mgr = uhmod->arg;
 		uvm_put_hook_mod(dmabuf, PROCESS_DI_MGR);
 		attached = true;
-		uvm_di_mgr = uhmod->arg;
 		if (!uvm_di_mgr) {
 			dp_buf_print(buf_mgr, PRINT_ERROR,
 				"attach:uvm_di_mgr is null, dmabuf=%p\n", dmabuf);
-			dma_buf_put(dmabuf);
 			return -EINVAL;
 		}
 		dp_buf_print(buf_mgr, PRINT_OTHER, "uvm_di_mgr=%px\n", uvm_di_mgr);
@@ -454,8 +514,8 @@ int buf_mgr_to_file(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 
 	if (attached) {
 		if (uvm_di_mgr->buf_mgr != buf_mgr) {
-			buf_mgr_put(uvm_di_mgr->buf_mgr);
 			buf_mgr_get(buf_mgr);
+			buf_mgr_put(uvm_di_mgr->buf_mgr);
 			uvm_di_mgr->buf_mgr = buf_mgr;
 			dp_buf_print(buf_mgr, PRINT_ERROR, "%s:buf_mgr changed\n", __func__);
 		}
@@ -482,7 +542,13 @@ int buf_mgr_to_file(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 	ret = uvm_attach_hook_mod(dmabuf, &info);
 	if (ret < 0) {
 		dp_buf_print(buf_mgr, PRINT_ERROR, "fail attach PROCESS_DI_MGR\n");
-		return -EINVAL;
+		if (!IS_ERR_OR_NULL(uvm_di_mgr->uhmod_v4lvideo))
+			uvm_put_hook_mod(dmabuf, VF_PROCESS_V4LVIDEO);
+		if (!IS_ERR_OR_NULL(uvm_di_mgr->uhmod_dec))
+			uvm_put_hook_mod(dmabuf, VF_SRC_DECODER);
+		buf_mgr_put(buf_mgr);
+		vfree(uvm_di_mgr);
+		return ret;
 	}
 	return 0;
 }
@@ -498,13 +564,14 @@ struct uvm_di_mgr_t *get_uvm_di_mgr(struct file *file_vf)
 	}
 
 	uhmod = uvm_get_hook_mod((struct dma_buf *)(file_vf->private_data), PROCESS_DI_MGR);
-	if (!uhmod) {
+	if (IS_ERR_OR_NULL(uhmod)) {
 		pr_err("%s uhmod is NULL\n", __func__);
 		return NULL;
 	}
 
 	if (IS_ERR_VALUE(uhmod) || !uhmod->arg) {
 		pr_err("%s file_private_data is NULL\n", __func__);
+		uvm_put_hook_mod((struct dma_buf *)(file_vf->private_data), PROCESS_DI_MGR);
 		return NULL;
 	}
 	uvm_di_mgr = uhmod->arg;
@@ -520,18 +587,24 @@ struct uvm_di_mgr_t *get_uvm_di_mgr(struct file *file_vf)
  *
  * @return	   0 for  success, or fail type if < 0
  */
-int vf_ref_count_dec(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
+static bool vf_ref_count_dec_locked(struct dp_buf_mgr_t *buf_mgr,
+				    struct vf_ref_t *vf_ref,
+				    struct file **recycle_file)
 {
+	bool popped = false;
+
+	if (recycle_file)
+		*recycle_file = NULL;
+	if (!vf_ref || !atomic_read(&vf_ref->on_use))
+		return false;
+
 	dp_buf_print(buf_mgr, PRINT_OTHER, "ref_count need -1: frame_index=%d, cur_count=%d\n",
 		vf_ref->frame_index, vf_ref->ref_count);
-	mutex_lock(&buf_mgr->ref_count_mutex);
 
 	if (vf_ref->ref_count > 1) {
 		vf_ref->ref_count--;
-		mutex_unlock(&buf_mgr->ref_count_mutex);
 	} else if (vf_ref->ref_count == 1) {
 		vf_ref->ref_count = 0;
-		mutex_unlock(&buf_mgr->ref_count_mutex);
 
 		dp_buf_print(buf_mgr, PRINT_OTHER, "recycle: frame_index=%d\n",
 			vf_ref->frame_index);
@@ -540,18 +613,40 @@ int vf_ref_count_dec(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
 		 * back into its queue even when the reset moved the generation
 		 * on: this drop belongs to that same reset.
 		 */
-		if (vf_ref->qbuf_id > 0)
-			buf_mgr->recycle_buffer_cb(buf_mgr->caller_data, vf_ref->file,
-				buf_mgr->instance_id);
-		else
+		if (vf_ref->qbuf_id > 0) {
+			if (recycle_file)
+				*recycle_file = vf_ref->file;
+		} else {
 			dp_buf_print(buf_mgr, PRINT_ERROR,
 				"ref_dec, no qbuf, no recycle %d, %d\n",
 				vf_ref->qbuf_id, buf_mgr->reset_id);
-		pop_from_ref_list(buf_mgr, vf_ref);
+		}
+		pop_from_ref_list_locked(buf_mgr, vf_ref);
+		popped = true;
 	} else {
-		mutex_unlock(&buf_mgr->ref_count_mutex);
-		dp_buf_print(buf_mgr, PRINT_ERROR, "ref_count is 0 !!!\n");
+		dp_buf_print(buf_mgr, PRINT_ERROR,
+			"ref_count is 0 !!! frame_index=%d\n",
+			vf_ref->frame_index);
+		pop_from_ref_list_locked(buf_mgr, vf_ref);
+		popped = true;
 	}
+	return popped;
+}
+
+int vf_ref_count_dec(struct dp_buf_mgr_t *buf_mgr, struct vf_ref_t *vf_ref)
+{
+	struct file *recycle_file = NULL;
+
+	if (!buf_mgr || !vf_ref)
+		return -1;
+
+	mutex_lock(&buf_mgr_list_mutex);
+	vf_ref_count_dec_locked(buf_mgr, vf_ref, &recycle_file);
+	mutex_unlock(&buf_mgr_list_mutex);
+
+	if (recycle_file)
+		buf_mgr->recycle_buffer_cb(buf_mgr->caller_data, recycle_file,
+					   buf_mgr->instance_id);
 	return 0;
 }
 
@@ -601,7 +696,11 @@ int buf_mgr_release(struct dp_buf_mgr_t *buf_mgr)
 		return -1;
 	}
 
-	buf_mgr->reset_id++;
+	mutex_lock(&buf_mgr_list_mutex);
+	WRITE_ONCE(buf_mgr->reset_id, buf_mgr->reset_id + 1);
+	buf_mgr->ref_list_1 = NULL;
+	buf_mgr->ref_list_2 = NULL;
+	mutex_unlock(&buf_mgr_list_mutex);
 	dp_buf_print(buf_mgr, PRINT_OTHER, "%s func is called\n", __func__);
 	buf_mgr_put(buf_mgr);
 	return 0;
@@ -617,34 +716,50 @@ EXPORT_SYMBOL(buf_mgr_release);
  */
 int buf_mgr_reset(struct dp_buf_mgr_t *buf_mgr)
 {
+	struct file *recycle[VF_LIST_COUNT];
+	int nr_recycle = 0;
+	int i;
+
 	if (!buf_mgr) {
 		pr_err("%s buf_mgr is null\n", __func__);
 		return -1;
 	}
 
 	dp_buf_print(buf_mgr, PRINT_OTHER, "%s func is called\n", __func__);
+	memset(recycle, 0, sizeof(recycle));
 
+	/*
+	 * Drain every slot that still belongs to the old generation, not just
+	 * ref_list_1/2.  Callbacks are collected and invoked after the locks
+	 * are dropped so the recycle path cannot deadlock against us.
+	 */
+	mutex_lock(&buf_mgr->file_mutex);
+	mutex_lock(&buf_mgr_list_mutex);
 	buf_mgr->receive_count = 0;
+	for (i = 0; i < VF_LIST_COUNT; i++) {
+		struct vf_ref_t *vf_ref = &buf_mgr->ref_list[i];
 
-	if (buf_mgr->ref_list_1) {
-		if (buf_mgr->ref_list_1->ref_number == 2) {
-			vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_1);
-		} else if (buf_mgr->ref_list_1->ref_number == 3) {
-			vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_1);
-			vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_1);
+		while (atomic_read(&vf_ref->on_use)) {
+			struct file *file = NULL;
+
+			vf_ref_count_dec_locked(buf_mgr, vf_ref, &file);
+			if (file && nr_recycle < VF_LIST_COUNT)
+				recycle[nr_recycle++] = file;
 		}
 	}
 
-	if (buf_mgr->ref_list_2 && buf_mgr->ref_list_2->ref_number == 3)
-		vf_ref_count_dec(buf_mgr, buf_mgr->ref_list_2);
-
 	/* Move the generation on only once the pending holders are dropped. */
-	mutex_lock(&buf_mgr->file_mutex);
 	WRITE_ONCE(buf_mgr->reset_id, buf_mgr->reset_id + 1);
-	mutex_unlock(&buf_mgr->file_mutex);
-
 	buf_mgr->ref_list_1 = NULL;
 	buf_mgr->ref_list_2 = NULL;
+	mutex_unlock(&buf_mgr_list_mutex);
+	mutex_unlock(&buf_mgr->file_mutex);
+
+	for (i = 0; i < nr_recycle; i++) {
+		if (recycle[i])
+			buf_mgr->recycle_buffer_cb(buf_mgr->caller_data,
+				recycle[i], buf_mgr->instance_id);
+	}
 	return 0;
 }
 EXPORT_SYMBOL(buf_mgr_reset);
@@ -667,6 +782,8 @@ int buf_mgr_dq_checkin(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 
 	if (!di_proc_enable)
 		return -1;
+	if (!buf_mgr || !file)
+		return -1;
 
 	vf = get_vf_from_file(buf_mgr, file);
 	if (!vf) {
@@ -683,7 +800,8 @@ int buf_mgr_dq_checkin(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 		return -1;
 	}
 
-	push_to_ref_list(buf_mgr, vf, file);
+	if (push_to_ref_list(buf_mgr, vf, file) < 0)
+		return -1;
 	buf_mgr_to_file(buf_mgr, file);
 	return 0;
 }
@@ -702,8 +820,12 @@ int buf_mgr_q_checkin(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 	struct vf_ref_t *vf_ref = NULL;
 	struct vf_ref_t *vf_ref1 = NULL;
 	struct vf_ref_t *vf_ref2 = NULL;
+	struct file *recycle[3];
+	int nr_recycle = 0;
 
 	if (!di_proc_enable)
+		return -1;
+	if (!buf_mgr || !file)
 		return -1;
 
 	/*get main vf*/
@@ -717,47 +839,93 @@ int buf_mgr_q_checkin(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 	dp_buf_print(buf_mgr, PRINT_OTHER,
 		"q_checkin: frame_index=%d, %px, %px\n", vf->frame_index, buf_mgr, file);
 
-	vf_ref = get_ref_from_list(buf_mgr, vf);
+	memset(recycle, 0, sizeof(recycle));
+	mutex_lock(&buf_mgr_list_mutex);
+
+	vf_ref = get_ref_from_list_locked(buf_mgr, vf);
 	if (!vf_ref) {
+		mutex_unlock(&buf_mgr_list_mutex);
 		dp_buf_print(buf_mgr, PRINT_ERROR, "q_checkin ref dec fail\n");
 		return -1;
 	}
 
 	if (vf_ref->qbuf_id > 0) {
-		dp_buf_print(buf_mgr, PRINT_ERROR, "q_checkin second:%d %d\n",
-			vf_ref->qbuf_id, buf_mgr->reset_id);
-		vf_ref->qbuf_id = buf_mgr->reset_id;
-		return 0;
+		if (vf_ref->qbuf_id == buf_mgr->reset_id &&
+		    vf_ref->buf_mgr_reset_id == buf_mgr->reset_id) {
+			/* duplicate qbuf inside the same generation */
+			dp_buf_print(buf_mgr, PRINT_ERROR, "q_checkin second:%d %d\n",
+				vf_ref->qbuf_id, buf_mgr->reset_id);
+			mutex_unlock(&buf_mgr_list_mutex);
+			return 0;
+		}
+		/*
+		 * Stale record from a previous generation: do not silently
+		 * overwrite qbuf_id, process the returned buffer instead.
+		 */
+		dp_buf_print(buf_mgr, PRINT_ERROR,
+			"q_checkin stale qbuf: %d, slot epoch %d, cur %d\n",
+			vf_ref->qbuf_id, vf_ref->buf_mgr_reset_id, buf_mgr->reset_id);
+		vf_ref->buf_mgr_reset_id = buf_mgr->reset_id;
 	}
 	vf_ref->qbuf_id = buf_mgr->reset_id;
 
 	/*drop frame, need N, N-1, N-2 ref-1*/
 	if (!vf_ref->di_processed) {
 		if (vf_ref->ref_other_number == 2) {
-			vf_ref1 = get_ref1_from_list(buf_mgr, vf_ref);
-			if (!vf_ref1) {
-				dp_buf_print(buf_mgr, PRINT_ERROR, "q_checkin 0ref1 dec fail\n");
-				return 0;
+			vf_ref1 = get_ref1_from_list_locked(buf_mgr, vf_ref);
+			if (vf_ref1) {
+				vf_ref_count_dec_locked(buf_mgr, vf_ref1, &recycle[nr_recycle]);
+				if (recycle[nr_recycle])
+					nr_recycle++;
+			} else {
+				dp_buf_print(buf_mgr, PRINT_ERROR,
+					"q_checkin 0ref1 dec fail\n");
 			}
-			vf_ref_count_dec(buf_mgr, vf_ref1);
-		} else if  (vf_ref->ref_other_number == 3) {
-			vf_ref1 = get_ref1_from_list(buf_mgr, vf_ref);
-			if (!vf_ref1) {
-				dp_buf_print(buf_mgr, PRINT_ERROR, "q_checkin 1ref1 dec fail\n");
-				return 0;
+		} else if (vf_ref->ref_other_number == 3) {
+			vf_ref1 = get_ref1_from_list_locked(buf_mgr, vf_ref);
+			if (vf_ref1) {
+				vf_ref2 = get_ref1_from_list_locked(buf_mgr, vf_ref1);
+				if (vf_ref2) {
+					vf_ref_count_dec_locked(buf_mgr, vf_ref2,
+						&recycle[nr_recycle]);
+					if (recycle[nr_recycle])
+						nr_recycle++;
+					vf_ref_count_dec_locked(buf_mgr, vf_ref1,
+						&recycle[nr_recycle]);
+					if (recycle[nr_recycle])
+						nr_recycle++;
+				} else {
+					dp_buf_print(buf_mgr, PRINT_ERROR,
+						"q_checkin ref2 dec fail\n");
+					vf_ref_count_dec_locked(buf_mgr, vf_ref1,
+						&recycle[nr_recycle]);
+					if (recycle[nr_recycle])
+						nr_recycle++;
+				}
+			} else {
+				dp_buf_print(buf_mgr, PRINT_ERROR,
+					"q_checkin 1ref1 dec fail\n");
 			}
-
-			vf_ref2 = get_ref1_from_list(buf_mgr, vf_ref1);
-			if (!vf_ref2) {
-				dp_buf_print(buf_mgr, PRINT_ERROR, "q_checkin ref2 dec fail\n");
-				return 0;
-			}
-			vf_ref_count_dec(buf_mgr, vf_ref2);
-			vf_ref_count_dec(buf_mgr, vf_ref1);
 		}
 	}
 
-	vf_ref_count_dec(buf_mgr, vf_ref);
+	/* always drop our own reference, even if a neighbour lookup failed */
+	if (atomic_read(&vf_ref->on_use)) {
+		vf_ref_count_dec_locked(buf_mgr, vf_ref, &recycle[nr_recycle]);
+		if (recycle[nr_recycle])
+			nr_recycle++;
+	}
+	mutex_unlock(&buf_mgr_list_mutex);
+
+	{
+		int k;
+
+		for (k = 0; k < nr_recycle; k++) {
+			if (recycle[k])
+				buf_mgr->recycle_buffer_cb(buf_mgr->caller_data,
+					recycle[k], buf_mgr->instance_id);
+		}
+	}
 
 	return 0;
 }
@@ -768,6 +936,9 @@ int buf_mgr_free_checkin(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 	struct vframe_s *vf = NULL;
 	struct vf_ref_t *vf_ref = NULL;
 
+	if (!buf_mgr || !file)
+		return -1;
+
 	/*get main vf*/
 	vf = get_vf_from_file(buf_mgr, file);
 	if (!vf) {
@@ -777,14 +948,18 @@ int buf_mgr_free_checkin(struct dp_buf_mgr_t *buf_mgr, struct file *file)
 
 	dp_buf_print(buf_mgr, PRINT_OTHER, "free_checkin: frame_index=%d\n", vf->frame_index);
 
-	vf_ref = get_ref_from_list(buf_mgr, vf);
+	mutex_lock(&buf_mgr->file_mutex);
+	mutex_lock(&buf_mgr_list_mutex);
+	vf_ref = get_ref_from_list_locked(buf_mgr, vf);
 	if (!vf_ref) {
+		mutex_unlock(&buf_mgr_list_mutex);
+		mutex_unlock(&buf_mgr->file_mutex);
 		dp_buf_print(buf_mgr, PRINT_OTHER, "free_checkin ref dec fail\n");
 		return -1;
 	}
 
-	mutex_lock(&buf_mgr->file_mutex);
-	pop_from_ref_list(buf_mgr, vf_ref);
+	pop_from_ref_list_locked(buf_mgr, vf_ref);
+	mutex_unlock(&buf_mgr_list_mutex);
 	mutex_unlock(&buf_mgr->file_mutex);
 
 	return 0;
@@ -823,7 +998,10 @@ int di_processed_checkin(struct file *file)
 	struct vf_ref_t *vf_ref1 = NULL;
 	struct vf_ref_t *vf_ref2 = NULL;
 	struct dp_buf_mgr_t *buf_mgr = NULL;
+	struct file *recycle[2];
+	int nr_recycle = 0;
 	int need_dec_two = false;
+	int k;
 
 	buf_mgr = get_buf_mgr(file);
 	if (!buf_mgr) {
@@ -839,8 +1017,14 @@ int di_processed_checkin(struct file *file)
 
 	dp_buf_print(buf_mgr, PRINT_OTHER, "processed: frame_index=%d\n", vf->frame_index);
 
-	vf_ref = get_ref_from_list(buf_mgr, vf);
+	memset(recycle, 0, sizeof(recycle));
+	mutex_lock(&buf_mgr->file_mutex);
+	mutex_lock(&buf_mgr_list_mutex);
+
+	vf_ref = get_ref_from_list_locked(buf_mgr, vf);
 	if (!vf_ref) {
+		mutex_unlock(&buf_mgr_list_mutex);
+		mutex_unlock(&buf_mgr->file_mutex);
 		dp_buf_print(buf_mgr, PRINT_ERROR, "processed:ref dec fail\n");
 		return -1;
 	}
@@ -848,30 +1032,31 @@ int di_processed_checkin(struct file *file)
 	if (vf_ref->ref_other_number > 2)
 		need_dec_two = true;
 
-	mutex_lock(&buf_mgr->file_mutex);
-
 	if (vf_ref->ref_other_number > 1) {
-		vf_ref1 = get_ref1_from_list(buf_mgr, vf_ref);
+		vf_ref1 = get_ref1_from_list_locked(buf_mgr, vf_ref);
 		if (!vf_ref1) {
-			mutex_unlock(&buf_mgr->file_mutex);
 			dp_buf_print(buf_mgr, PRINT_ERROR,
 				"processed: ref1 dec fail, frame_index=%d\n", vf->frame_index);
-			return -1;
+		} else if (!need_dec_two) {
+			vf_ref_count_dec_locked(buf_mgr, vf_ref1, &recycle[nr_recycle]);
+			if (recycle[nr_recycle])
+				nr_recycle++;
 		}
-		if (!need_dec_two)
-			vf_ref_count_dec(buf_mgr, vf_ref1);
 	}
 
-	if (need_dec_two) {
-		vf_ref2 = get_ref1_from_list(buf_mgr, vf_ref1);
+	if (need_dec_two && vf_ref1) {
+		vf_ref2 = get_ref1_from_list_locked(buf_mgr, vf_ref1);
 		if (!vf_ref2) {
-			mutex_unlock(&buf_mgr->file_mutex);
 			dp_buf_print(buf_mgr, PRINT_ERROR,
 				"processed: ref2 dec fail, frame_index=%d\n", vf->frame_index);
-			return -1;
+		} else {
+			vf_ref_count_dec_locked(buf_mgr, vf_ref2, &recycle[nr_recycle]);
+			if (recycle[nr_recycle])
+				nr_recycle++;
 		}
-		vf_ref_count_dec(buf_mgr, vf_ref2);
-		vf_ref_count_dec(buf_mgr, vf_ref1);
+		vf_ref_count_dec_locked(buf_mgr, vf_ref1, &recycle[nr_recycle]);
+		if (recycle[nr_recycle])
+			nr_recycle++;
 	}
 
 	if (vf_ref->di_processed)
@@ -879,8 +1064,15 @@ int di_processed_checkin(struct file *file)
 	vf_ref->di_processed = true;
 
 	/*if index = N processes, force release all frame that < N*/
-	print_all_in_ref_list(buf_mgr);
+	print_all_in_ref_list_locked(buf_mgr);
+	mutex_unlock(&buf_mgr_list_mutex);
 	mutex_unlock(&buf_mgr->file_mutex);
+
+	for (k = 0; k < nr_recycle; k++) {
+		if (recycle[k])
+			buf_mgr->recycle_buffer_cb(buf_mgr->caller_data,
+				recycle[k], buf_mgr->instance_id);
+	}
 	return 0;
 }
 
@@ -901,6 +1093,7 @@ int di_get_ref_vf(struct file *file, struct vframe_s **vf_1, struct vframe_s **v
 	struct vframe_s *vf = NULL;
 	struct vf_ref_t *vf_ref1 = NULL;
 	struct vf_ref_t *vf_ref2 = NULL;
+	int ret = 0;
 
 	*vf_1 = NULL;
 	*vf_2 = NULL;
@@ -919,15 +1112,18 @@ int di_get_ref_vf(struct file *file, struct vframe_s **vf_1, struct vframe_s **v
 		return -1;
 	}
 
-	vf_ref = get_ref_from_list(buf_mgr, vf);
+	mutex_lock(&buf_mgr_list_mutex);
+	vf_ref = get_ref_from_list_locked(buf_mgr, vf);
 	if (!vf_ref) {
+		mutex_unlock(&buf_mgr_list_mutex);
 		dp_buf_print(buf_mgr, PRINT_ERROR, "%s: get vf_ref fail\n", __func__);
 		return -1;
 	}
 
 	if (vf_ref->ref_number > 1 && vf_ref->buf_mgr_reset_id == buf_mgr->reset_id) {
-		vf_ref1 = get_ref1_from_list(buf_mgr, vf_ref);
+		vf_ref1 = get_ref1_from_list_locked(buf_mgr, vf_ref);
 		if (!vf_ref1) {
+			mutex_unlock(&buf_mgr_list_mutex);
 			dp_buf_print(buf_mgr, PRINT_ERROR, "%s: get vf_ref1 fail\n", __func__);
 			return -1;
 		}
@@ -936,15 +1132,17 @@ int di_get_ref_vf(struct file *file, struct vframe_s **vf_1, struct vframe_s **v
 	}
 
 	if (vf_ref->ref_number > 2 && vf_ref->buf_mgr_reset_id == buf_mgr->reset_id) {
-		vf_ref2 = get_ref1_from_list(buf_mgr, vf_ref1);
+		vf_ref2 = get_ref1_from_list_locked(buf_mgr, vf_ref1);
 		if (!vf_ref2) {
+			mutex_unlock(&buf_mgr_list_mutex);
 			dp_buf_print(buf_mgr, PRINT_ERROR, "processed: ref2 dec fail\n");
 			return -1;
 		}
 		*vf_2 = vf_ref2->vf;
 		*file_2 = vf_ref2->file;
 	}
-	return 0;
+	mutex_unlock(&buf_mgr_list_mutex);
+	return ret;
 }
 
 void buf_mgr_file_lock(struct uvm_di_mgr_t *uvm_di_mgr)
